@@ -1,14 +1,14 @@
-"""Exercise the VM's process wait script with controllable ps and pkill."""
+"""Exercise the VM's PostgreSQL termination script with controllable ps and pkill."""
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
-SCRIPT = Path(__file__).resolve().parents[2] / "jepsen/resources/await-postgres-exit.sh"
+SCRIPT = Path(__file__).resolve().parents[2] / "jepsen/resources/kill-and-await-postgres-exit.sh"
 
 
-class AwaitPostgresExitTest(unittest.TestCase):
+class KillAndAwaitPostgresExitTest(unittest.TestCase):
     def run_with_ps(self, body, budget="4s", pkill_body="exit 0"):
         with tempfile.TemporaryDirectory() as tmp:
             ps = Path(tmp) / "ps"
@@ -52,7 +52,7 @@ fi
         self.assertIn("42 D io_wait postgres", result.stderr)
         self.assertNotIn("ps timed out", result.stderr)
 
-    def test_signals_postgres_process_missed_by_initial_kill(self):
+    def test_signals_live_postgres_and_waits_for_exit(self):
         result = self.run_with_ps('''
 if [[ ! -e $PS_STATE ]]; then
     echo '42 S futex_wait_queue postgres'

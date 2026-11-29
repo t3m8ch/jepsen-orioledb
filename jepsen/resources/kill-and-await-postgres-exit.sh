@@ -1,8 +1,8 @@
 #!/bin/bash
 set -eu
 
-# Wait for quiescence before dropping the LazyFS cache. A backend can appear
-# during the initial pkill sweep, so signal again while live processes remain.
+# Kill PostgreSQL and wait for quiescence. A backend can appear during a
+# pkill sweep, so keep signaling while live processes remain.
 
 next_log=0
 while :; do
