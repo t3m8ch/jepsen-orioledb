@@ -203,10 +203,12 @@ mise run test:run -- --engine postgres --workload append --time-limit 30 \
   --lazyfs --nemesis kill --lose-unfsynced-writes
 ```
 
-Jepsen waits for PostgreSQL to exit and for LazyFS to confirm the cache drop
-before allowing recovery. Missing confirmation blocks the next restart on that
-node. The fault checker requires at least one confirmed cache drop and rejects
-any unconfirmed attempt. This confirms fault injection, not transaction durability.
+LazyFS runs outside the PostgreSQL cgroup. Jepsen requests a cache drop only
+once that cgroup is empty, then waits for LazyFS to acknowledge the request
+before allowing PostgreSQL to restart. If either step cannot be confirmed, Jepsen
+blocks the restart. The fault checker requires at least one confirmed cache drop
+and rejects any unconfirmed attempt. This confirms fault injection, not
+transaction durability.
 
 Set OrioleDB buffer sizes before server startup with `--main-buffers` and
 `--undo-buffers`. Each accepts a positive integer followed by `kB`, `MB`, `GB`, or
@@ -227,7 +229,11 @@ for example `--workload append`, `rw`, `internal`, `internal-sim`, and `default-
 The isolation level and expected model are set using the standard `--isolation` and
 `--expected-consistency-model` options. Available faults are `none`, `kill`, `pause`,
 and `kill,pause`. After injecting faults, the generator clears them and resumes the workload
-to verify recovery. `kill` means SIGKILL to PostgreSQL processes, not VM power loss.
+to verify recovery. The guest needs systemd and cgroup v2 with `cgroup.kill`.
+Jepsen runs PostgreSQL in a transient service without automatic restart and waits
+for `SELECT 1` before reporting it ready. `kill` sends SIGKILL to the test
+PostgreSQL cgroup, including its backends. It does not simulate VM power loss or
+clear the LazyFS cache unless `--lose-unfsynced-writes` is set.
 The `--node` / `--nodes` options do not switch nodes: only n1 from Vagrant is used.
 SSH access is taken from `vagrant ssh-config n1`, including the Vagrant-generated
 key. JDBC connects to `192.168.77.11`.
