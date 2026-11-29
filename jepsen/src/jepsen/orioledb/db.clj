@@ -232,12 +232,12 @@ log_line_prefix = '%m [%p] '
     "Kills PostgreSQL and waits for LazyFS to confirm the cache drop."))
 
 (defn database []
-  (let [lifecycle (Object.)
+  (let [lifecycle-lock (Object.)
         unconfirmed-nodes (atom #{})]
     (reify
       db/DB
       (setup! [_ test node]
-        (locking lifecycle
+        (locking lifecycle-lock
           (check-cgroup!)
           (page-stats/stop!)
           (install! test)
@@ -245,7 +245,7 @@ log_line_prefix = '%m [%p] '
           (setup-cluster! test)
           (swap! unconfirmed-nodes disj node)))
       (teardown! [_ _test _node]
-        (locking lifecycle
+        (locking lifecycle-lock
           (page-stats/stop!)
           (stop-unit!)
           (assert-no-legacy-postmaster!)
@@ -256,13 +256,13 @@ log_line_prefix = '%m [%p] '
 
       db/Kill
       (start! [_ test node]
-        (locking lifecycle
+        (locking lifecycle-lock
           (when (contains? @unconfirmed-nodes node)
             (throw (ex-info "Cannot restart PostgreSQL after unconfirmed exit or LazyFS cache loss"
                             {:node node})))
           (start! test)))
       (kill! [_ _test node]
-        (locking lifecycle
+        (locking lifecycle-lock
           (try
             (kill-postgres! :optional)
             (catch Exception e
@@ -271,7 +271,7 @@ log_line_prefix = '%m [%p] '
 
       CacheLoss
       (kill-with-cache-loss! [_ _test node]
-        (locking lifecycle
+        (locking lifecycle-lock
           ;; A timed-out request may still complete. Never mistake its ACK for a new one.
           (when (contains? @unconfirmed-nodes node)
             (throw (ex-info "Previous LazyFS cache loss or cgroup exit was not confirmed" {:node node})))
@@ -282,8 +282,8 @@ log_line_prefix = '%m [%p] '
             result)))
 
       db/Pause
-      (pause! [_ _test _node] (locking lifecycle (freeze! :freeze)))
-      (resume! [_ _test _node] (locking lifecycle (freeze! :thaw)))
+      (pause! [_ _test _node] (locking lifecycle-lock (freeze! :freeze)))
+      (resume! [_ _test _node] (locking lifecycle-lock (freeze! :thaw)))
 
       db/LogFiles
       (log-files [_ test _node]
