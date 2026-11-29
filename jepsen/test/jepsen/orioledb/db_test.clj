@@ -34,6 +34,36 @@
                             (db/unmount-pgdata!)))
       (is (= [:findmnt] @commands)))))
 
+(deftest teardown-checks-process-exit-before-unmounting
+  (doseq [{:keys [blocked fail-exit? expected]}
+          [{:expected [:status :stop :verify :unmount :rm]}
+           {:blocked :status :expected [:status :verify :unmount :rm]}
+           {:blocked :stop :expected [:status :stop :verify :unmount :rm]}
+           {:blocked :status :fail-exit? true :expected [:status :verify]}]]
+    (let [steps (atom [])]
+      (with-redefs [page-stats/stop! (fn [])
+                    db/signal! (fn [_])
+                    cu/exists? (constantly true)
+                    db/unmount-pgdata! #(swap! steps conj :unmount)
+                    c/exec (fn [& args]
+                             (let [step (cond
+                                          (= :rm (first args)) :rm
+                                          (= :status (last args)) :status
+                                          (= :stop (last args)) :stop
+                                          :else :verify)]
+                               (swap! steps conj step)
+                               (when (= step blocked)
+                                 (throw (ex-info "Remote command timed out"
+                                                 {:type :jepsen.control/nonzero-exit
+                                                  :exit 124})))
+                               (when (and (= :verify step) fail-exit?)
+                                 (throw (ex-info "PostgreSQL still running" {})))))]
+        (if fail-exit?
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"PostgreSQL still running"
+                                (jdb/teardown! (db/database) {} "n1")))
+          (jdb/teardown! (db/database) {} "n1")))
+      (is (= expected @steps)))))
+
 (deftest cluster-config-selects-engine
   (doseq [[engine preload access-method] [[:postgres "" "heap"]
                                           [:orioledb "orioledb" "orioledb"]]]
