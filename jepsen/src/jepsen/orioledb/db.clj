@@ -206,6 +206,12 @@ log_line_prefix = '%m [%p] '
             ;; durable before the first cache-loss fault.
             (c/exec :sync (str data-dir "/postgresql.conf")
                     (str data-dir "/pg_hba.conf"))))
+  ;; Stage readable copies before any fault can make PGDATA inaccessible.
+  (c/su
+   (doseq [filename ["postgresql.conf" "pg_hba.conf"]]
+     (let [target (str log-dir "/" filename)]
+       (c/exec :cp (str data-dir "/" filename) target)
+       (c/exec :chmod "0644" target))))
   (check-cluster! test))
 
 (defprotocol CacheLoss
@@ -264,12 +270,6 @@ log_line_prefix = '%m [%p] '
       db/LogFiles
       (log-files [_ test _node]
         (page-stats/stop!)
-        ;; PGDATA is 0700; stage copies readable by the SSH user for Jepsen download.
-        (c/su
-         (doseq [filename ["postgresql.conf" "pg_hba.conf"]]
-           (when (cu/exists? (str data-dir "/" filename))
-             (c/exec :cp (str data-dir "/" filename) (str log-dir "/" filename))
-             (c/exec :chmod "0644" (str log-dir "/" filename)))))
         (cond-> {log-file "postgresql.log"
                  build-info-file "build-info.json"
                  (str log-dir "/postgresql.conf") "postgresql.conf"

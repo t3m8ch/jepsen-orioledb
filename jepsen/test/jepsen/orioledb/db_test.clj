@@ -25,6 +25,36 @@
         (db/setup-cluster! {:lazyfs enabled?}))
       (is (= (if enabled? [:mount :initdb] [:initdb]) @steps)))))
 
+(deftest setup-stages-configs-for-log-collection
+  (let [copies (atom [])]
+    (with-redefs [c/exec (fn [& args]
+                           (when (#{:cp :chmod} (first args))
+                             (swap! copies conj (vec args))))
+                  cu/write-file! (fn [& _])
+                  db/check-cluster! (fn [_] (swap! copies conj :check))]
+      (db/setup-cluster! {}))
+    (is (= (conj (vec (mapcat (fn [filename]
+                                (let [target (str db/log-dir "/" filename)]
+                                  [[:cp (str db/data-dir "/" filename) target]
+                                   [:chmod "0644" target]]))
+                              ["postgresql.conf" "pg_hba.conf"]))
+                 :check)
+           @copies))))
+
+(deftest log-collection-does-not-access-pgdata
+  (let [test {:lazyfs true}
+        lazyfs-log (:log-file db/pg-lazyfs)]
+    (with-redefs [page-stats/stop! (fn [])
+                  c/exec (fn [& args]
+                           (throw (ex-info "Unexpected remote command" {:args args})))
+                  cu/exists? (fn [path]
+                               (is (str/starts-with? path (str db/log-dir "/")))
+                               true)]
+      (let [files (jdb/log-files (db/database) test "n1")]
+        (is (= "postgresql.conf" (get files (str db/log-dir "/postgresql.conf"))))
+        (is (= "pg_hba.conf" (get files (str db/log-dir "/pg_hba.conf"))))
+        (is (= "lazyfs.log" (get files lazyfs-log)))))))
+
 (deftest unmount-pgdata-rejects-an-unexpected-filesystem
   (let [commands (atom [])]
     (with-redefs [c/exec (fn [& args]
