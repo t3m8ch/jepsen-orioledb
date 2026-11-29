@@ -1,9 +1,8 @@
 #!/bin/bash
 set -eu
 
-# The script is needed to distinguish between cases where a specific ps call
-# is stuck and when the postgres process does not terminate after SIGKILL
-# for an extended period.
+# Wait for quiescence before dropping the LazyFS cache. A backend can appear
+# during the initial pkill sweep, so signal again while live processes remain.
 
 next_log=0
 while :; do
@@ -26,6 +25,19 @@ while :; do
   if ((SECONDS >= next_log)); then
     printf 'Still waiting for postgres (PID STAT WCHAN COMMAND):\n%s\n' "$live" >&2
     next_log=$((SECONDS + 1))
+  fi
+  if timeout --foreground 1s pkill -KILL -u postgres -x postgres; then
+    :
+  else
+    rc=$?
+    case $rc in
+    1) ;; # Processes may have exited since the probe.
+    124)
+      echo 'PostgreSQL SIGKILL retry: pkill timed out' >&2
+      exit 71
+      ;;
+    *) exit "$rc" ;;
+    esac
   fi
   sleep 0.1
 done
