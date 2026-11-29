@@ -16,7 +16,6 @@
             [next.jdbc.result-set :as rs]))
 
 (def prefix "/opt/jepsen/pgsql")
-(def ^:private kill-and-await-postgres-exit-script (str prefix "/kill-and-await-postgres-exit.sh"))
 (def data-dir "/var/lib/jepsen/pgdata")
 (def log-dir "/var/log/jepsen")
 (def log-file (str log-dir "/postgresql.log"))
@@ -145,7 +144,8 @@ log_line_prefix = '%m [%p] '
 
 (defn kill-and-await-postgres-exit! []
   (c/su
-   (c/exec :timeout "10s" :bash kill-and-await-postgres-exit-script)))
+   (c/exec :timeout :-k "1s" "10s" :bash :-c
+           (slurp (io/resource "kill-and-await-postgres-exit.sh")))))
 
 (defn- try-pg-ctl-stop! []
   (let [pg-ctl (binary "pg_ctl")]
@@ -168,13 +168,10 @@ log_line_prefix = '%m [%p] '
   ;; A remote timeout cannot reap a pg_ctl stuck in an uninterruptible wait.
   (util/timeout 75000 (warn "pg_ctl teardown deadline elapsed; falling back to process checks")
                 (try-pg-ctl-stop!))
-  ;; Teardown also runs before setup, so the installed script may not exist yet.
-  ;; It checks /proc via ps and retries SIGKILL only while processes remain.
+  ;; Verify process exit without accessing PGDATA, including before setup.
   (util/timeout 12000
                 (throw (ex-info "PostgreSQL exit verification timed out; leaving PGDATA intact" {}))
-                (c/su
-                 (c/exec :timeout :-k "1s" "10s" :bash :-c
-                         (slurp (io/resource "kill-and-await-postgres-exit.sh"))))))
+                (kill-and-await-postgres-exit!)))
 
 (defn lose-unfsynced-writes! []
   (let [log (:log-file pg-lazyfs)
@@ -226,10 +223,6 @@ log_line_prefix = '%m [%p] '
         (swap! unconfirmed-nodes disj node)
         (page-stats/stop!)
         (install! test)
-        (when (:lose-unfsynced-writes test)
-          (c/su
-           (cu/write-file! (slurp (io/resource "kill-and-await-postgres-exit.sh"))
-                           kill-and-await-postgres-exit-script)))
         (page-stats/prepare!)
         (setup-cluster! test))
       (teardown! [_ _test _node]

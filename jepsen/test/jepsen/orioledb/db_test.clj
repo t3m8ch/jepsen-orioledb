@@ -1,5 +1,6 @@
 (ns jepsen.orioledb.db-test
-  (:require [clojure.string :as str]
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [jepsen.control :as c]
             [jepsen.control.util :as cu]
@@ -169,25 +170,13 @@
           (db/check-cluster! {:engine engine})
           (is (= extension? (boolean (some #{create-extension} @statements)))))))))
 
-(deftest postgres-exit-script-is-installed-only-for-cache-loss
-  (doseq [enabled? [false true]]
-    (let [steps (atom [])
-          script (str db/prefix "/kill-and-await-postgres-exit.sh")]
-      (with-redefs [page-stats/stop! (fn [])
-                    db/install! (fn [_] (swap! steps conj :install))
-                    cu/write-file! (fn [body path]
-                                     (is (str/starts-with? body "#!/bin/bash"))
-                                     (swap! steps conj [:write path]))
-                    page-stats/prepare! (fn [])
-                    db/setup-cluster! (fn [_] (swap! steps conj :cluster))
-                    c/exec (fn [& args] (swap! steps conj (vec args)))]
-        (jdb/setup! (db/database) {:lose-unfsynced-writes enabled?} "n1")
-        (when enabled?
-          (db/kill-and-await-postgres-exit!)))
-      (is (= (if enabled?
-               [:install [:write script] :cluster [:timeout "10s" :bash script]]
-               [:install :cluster])
-             @steps)))))
+(deftest postgres-exit-script-runs-remotely-without-setup
+  (let [commands (atom [])]
+    (with-redefs [c/exec (fn [& args] (swap! commands conj (vec args)))]
+      (db/kill-and-await-postgres-exit!))
+    (is (= [[:timeout :-k "1s" "10s" :bash :-c
+             (slurp (io/resource "kill-and-await-postgres-exit.sh"))]]
+           @commands))))
 
 (deftest cache-loss-kill-clears-cache-after-exit
   (let [steps (atom [])
