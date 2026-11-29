@@ -5,7 +5,8 @@
             [jepsen.orioledb.db :as db]
             [jepsen.generator :as gen]
             [jepsen.postgres.client :as pg]
-            [next.jdbc :as jdbc]))
+            [next.jdbc :as jdbc])
+  (:import (java.sql Connection SQLException)))
 
 (defn hold-snapshot! [test]
   (let [conn (pg/open test (:data-host test))]
@@ -21,9 +22,13 @@
         (throw e)))))
 
 (defn release-snapshot! [conn-atom]
-  (when-let [conn @conn-atom]
+  (when-let [^Connection conn @conn-atom]
     (try
       (.rollback conn)
+      (catch SQLException e
+        ;; A disconnected session no longer holds a snapshot we can roll back.
+        (when-not (#{"08003" "08006"} (.getSQLState e))
+          (throw e)))
       (finally
         (try
           (.close conn)
