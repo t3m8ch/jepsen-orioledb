@@ -1,0 +1,164 @@
+--- a/lazyfs/include/lazyfs/lazyfs.hpp
++++ b/lazyfs/include/lazyfs/lazyfs.hpp
+@@ -129,6 +129,12 @@
+      * @brief Lock for path of current injected fault.
+     */
+     std::mutex path_injecting_fault_lock;
++
++    // Internal callers already hold cache_command_lock.
++    static int getattr_under_cache_lock (const char*, struct stat*, struct fuse_file_info*);
++    static int truncate_under_cache_lock (const char*, off_t, struct fuse_file_info*);
++    static int write_under_cache_lock (const char*, const char*, size_t, off_t,
++                                       struct fuse_file_info*);
+ 
+   public:
+     /**
+--- a/lazyfs/src/lazyfs.cpp
++++ b/lazyfs/src/lazyfs.cpp
+@@ -528,11 +528,14 @@
+ void LazyFS::lfs_destroy (void*) { spdlog::info ("[lazyfs]: stopping LazyFS..."); }
+ 
+ int LazyFS::lfs_getattr (const char* path, struct stat* stbuf, struct fuse_file_info* fi) {
+-
+     std::shared_lock<std::shared_mutex> lock (cache_command_lock);
++    return getattr_under_cache_lock (path, stbuf, fi);
++}
++
++int LazyFS::getattr_under_cache_lock (const char* path, struct stat* stbuf, struct fuse_file_info* fi) {
+ 
+     if (this_ ()->FSConfig->log_all_operations) {
+-        spdlog::info ("[lazyfs.ops]: {}(path={})", __FUNCTION__, path);
++        spdlog::info ("[lazyfs.ops]: {}(path={})", "lfs_getattr", path);
+     }
+ 
+     (void)fi;
+@@ -678,7 +681,7 @@
+     fi->fh = res;
+ 
+     struct stat st;
+-    lfs_getattr (path, &st, fi);
++    getattr_under_cache_lock (path, &st, fi);
+ 
+     // --------------------------------------------------------------------------
+ 
+@@ -700,7 +703,7 @@
+     }
+ 
+     if (fi->flags & O_TRUNC)
+-        lfs_truncate (path, 0, fi);
++        truncate_under_cache_lock (path, 0, fi);
+ 
+     this_ ()->trigger_crash_fault ("open", "after", path, "", CRASH);
+ 
+@@ -723,7 +726,7 @@
+     fi->fh = res;
+ 
+     struct stat stbuf;
+-    lfs_getattr (path, &stbuf, fi);
++    getattr_under_cache_lock (path, &stbuf, fi);
+ 
+     string owner (path);
+     string inode = to_string (stbuf.st_ino);
+@@ -785,13 +788,20 @@
+                        size_t size,
+                        off_t offset,
+                        struct fuse_file_info* fi) {
++    std::shared_lock<std::shared_mutex> lock (cache_command_lock);
++    return write_under_cache_lock (path, buf, size, offset, fi);
++}
++
++int LazyFS::write_under_cache_lock (const char* path,
++                                   const char* buf,
++                                   size_t size,
++                                   off_t offset,
++                                   struct fuse_file_info* fi) {
+ 
+     this_ ()->trigger_crash_fault ("write", "before", path, "", CRASH);
+ 
+-    std::shared_lock<std::shared_mutex> lock (cache_command_lock);
+-
+     if (this_ ()->FSConfig->log_all_operations) {
+-        spdlog::info ("[lazyfs.ops]: {}(path={},size={},off={})", __FUNCTION__, path, size, offset);
++        spdlog::info ("[lazyfs.ops]: {}(path={},size={},off={})", "lfs_write", path, size, offset);
+     }
+ 
+     int fd;
+@@ -810,7 +820,7 @@
+ 
+     struct stat stats;
+ 
+-    lfs_getattr (path, &stats, fi);
++    getattr_under_cache_lock (path, &stats, fi);
+ 
+     string inode = this_ ()->FSCache->get_original_inode (OWNER);
+ 
+@@ -865,7 +875,7 @@
+                 if (size_to_fill > 0) {
+ 
+                     char* fill_zeros = (char*)calloc (size_to_fill, 1);
+-                    lfs_write (path, fill_zeros, size_to_fill, FILE_SIZE_BEFORE, NULL);
++                    write_under_cache_lock (path, fill_zeros, size_to_fill, FILE_SIZE_BEFORE, NULL);
+                     free (fill_zeros);
+                 }
+             }
+@@ -1165,7 +1175,7 @@
+     std::string OWNER (path);
+ 
+     struct stat stats;
+-    lfs_getattr (path, &stats, fi);
++    getattr_under_cache_lock (path, &stats, fi);
+ 
+     string inode = this_ ()->FSCache->get_original_inode (OWNER);
+ 
+@@ -1386,7 +1396,7 @@
+     std::shared_lock<std::shared_mutex> lock (cache_command_lock);
+ 
+     struct stat stats;
+-    lfs_getattr (path, &stats, fi);
++    getattr_under_cache_lock (path, &stats, fi);
+ 
+     if (this_ ()->FSConfig->log_all_operations) {
+         spdlog::info ("[lazyfs.ops]: {}(path={},isdatasync={})", __FUNCTION__, path, isdatasync);
+@@ -1546,17 +1556,20 @@
+ }
+ 
+ int LazyFS::lfs_truncate (const char* path, off_t truncate_size, struct fuse_file_info* fi) {
++    std::shared_lock<std::shared_mutex> lock (cache_command_lock);
++    return truncate_under_cache_lock (path, truncate_size, fi);
++}
++
++int LazyFS::truncate_under_cache_lock (const char* path, off_t truncate_size, struct fuse_file_info* fi) {
+     cout << ">> FTRUNCATE" << endl;
+ 
+     this_ ()->trigger_crash_fault ("truncate", "before", path, "", CRASH);
+ 
+-    std::shared_lock<std::shared_mutex> lock (cache_command_lock);
+-
+     struct stat stats;
+-    lfs_getattr (path, &stats, fi);
++    getattr_under_cache_lock (path, &stats, fi);
+ 
+     if (this_ ()->FSConfig->log_all_operations) {
+-        spdlog::info ("[lazyfs.ops]: {}(path={},size={})", __FUNCTION__, path, truncate_size);
++        spdlog::info ("[lazyfs.ops]: {}(path={},size={})", "lfs_truncate", path, truncate_size);
+     }
+ 
+     int res;
+@@ -1581,7 +1594,7 @@
+         else
+             res = truncate (path, 0);
+ 
+-        lfs_getattr (path, &stats, fi);
++        getattr_under_cache_lock (path, &stats, fi);
+         string newino = to_string (stats.st_ino);
+         if (this_ ()->FSCache->lockItemCheckExists (newino)) {
+             previous_metadata = this_ ()->FSCache->get_content_metadata (newino);
+@@ -1633,7 +1646,7 @@
+         char* buf = (char*)malloc (add_bytes_total);
+         memset (buf, 0, add_bytes_total);
+ 
+-        int r = lfs_write (path, buf, add_bytes_total, add_bytes_from_offset, fi);
++        int r = write_under_cache_lock (path, buf, add_bytes_total, add_bytes_from_offset, fi);
+ 
+         if (r != add_bytes_total) {
+ 

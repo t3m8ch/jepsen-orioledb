@@ -4,13 +4,14 @@
             [clj-commons.slingshot :refer [try+]]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [clojure.tools.logging :refer [info]]
+            [clojure.tools.logging :refer [info warn]]
             [jepsen.control :as c]
             [jepsen.control.util :as cu]
             [jepsen.db :as db]
             [jepsen.lazyfs :as lazyfs]
             [jepsen.orioledb.page-stats :as page-stats]
             [jepsen.postgres.client :as pg-client]
+            [jepsen.util :as util]
             [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs]))
 
@@ -146,6 +147,35 @@ log_line_prefix = '%m [%p] '
   (c/su
    (c/exec :timeout "10s" :bash await-postgres-exit-script)))
 
+(defn- try-pg-ctl-stop! []
+  (let [pg-ctl (binary "pg_ctl")]
+    (try+
+     (when (cu/exists? pg-ctl)
+       (when (try+
+              (c/sudo "postgres"
+                      (c/exec :timeout :-k "1s" "5s" pg-ctl :-D data-dir :status))
+              true
+              (catch [:exit 3] _ false))
+         (c/sudo "postgres"
+                 (c/exec :timeout :-k "1s" "65s"
+                         pg-ctl :-D data-dir :-m :immediate :-w :-t 60 :stop))))
+     (catch [:type :jepsen.control/nonzero-exit] failure
+       (warn "pg_ctl did not complete teardown; falling back to process checks"
+             (select-keys failure [:cmd :exit :err]))))))
+
+(defn- stop-postgres-for-teardown! []
+  (signal! "CONT")
+  ;; A remote timeout cannot reap a pg_ctl stuck in an uninterruptible wait.
+  (util/timeout 75000 (warn "pg_ctl teardown deadline elapsed; falling back to process checks")
+                (try-pg-ctl-stop!))
+  ;; Teardown also runs before setup, so the installed script may not exist yet.
+  ;; It checks /proc via ps and retries SIGKILL only while processes remain.
+  (util/timeout 12000
+                (throw (ex-info "PostgreSQL exit verification timed out; leaving PGDATA intact" {}))
+                (c/su
+                 (c/exec :timeout :-k "1s" "10s" :bash :-c
+                         (slurp (io/resource "await-postgres-exit.sh"))))))
+
 (defn lose-unfsynced-writes! []
   (let [log (:log-file pg-lazyfs)
         offset (inc (parse-long (c/exec :stat :-c "%s" log)))]
@@ -176,6 +206,12 @@ log_line_prefix = '%m [%p] '
             ;; durable before the first cache-loss fault.
             (c/exec :sync (str data-dir "/postgresql.conf")
                     (str data-dir "/pg_hba.conf"))))
+  ;; Stage readable copies before any fault can make PGDATA inaccessible.
+  (c/su
+   (doseq [filename ["postgresql.conf" "pg_hba.conf"]]
+     (let [target (str log-dir "/" filename)]
+       (c/exec :cp (str data-dir "/" filename) target)
+       (c/exec :chmod "0644" target))))
   (check-cluster! test))
 
 (defprotocol CacheLoss
@@ -198,13 +234,11 @@ log_line_prefix = '%m [%p] '
         (setup-cluster! test))
       (teardown! [_ _test _node]
         (page-stats/stop!)
-        (signal! "CONT")
-        (when (running?)
-          (c/sudo "postgres"
-                  (c/exec (binary "pg_ctl") :-D data-dir :-m :immediate :-w :-t 60 :stop)))
-        (signal! "KILL")
+        (stop-postgres-for-teardown!)
         ;; Also clean up a mount left by an interrupted run without --lazyfs.
-        (unmount-pgdata!)
+        (util/timeout 10000
+                      (throw (ex-info "PGDATA unmount timed out; leaving data intact" {:path data-dir}))
+                      (unmount-pgdata!))
         ;; Jepsen collects LogFiles before this teardown. Keep logs for diagnostics.
         (c/su (c/exec :rm :-rf data-dir (:lazyfs-dir pg-lazyfs) prefix archive)))
 
@@ -236,12 +270,6 @@ log_line_prefix = '%m [%p] '
       db/LogFiles
       (log-files [_ test _node]
         (page-stats/stop!)
-        ;; PGDATA is 0700; stage copies readable by the SSH user for Jepsen download.
-        (c/su
-         (doseq [filename ["postgresql.conf" "pg_hba.conf"]]
-           (when (cu/exists? (str data-dir "/" filename))
-             (c/exec :cp (str data-dir "/" filename) (str log-dir "/" filename))
-             (c/exec :chmod "0644" (str log-dir "/" filename)))))
         (cond-> {log-file "postgresql.log"
                  build-info-file "build-info.json"
                  (str log-dir "/postgresql.conf") "postgresql.conf"

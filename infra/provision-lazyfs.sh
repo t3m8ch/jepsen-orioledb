@@ -15,6 +15,13 @@ if [[ ! -d $prefix/.git ]]; then
   git clone https://github.com/dsrhaslab/lazyfs.git "$prefix"
 fi
 git -C "$prefix" checkout --detach "$commit"
+# The Vagrant shell provisioner uploads the script, not its companion patch.
+patch=$(mktemp)
+trap 'rm -f "$patch"' EXIT
+printf '%s' "${1:?missing LazyFS patch}" | base64 -d > "$patch"
+if ! git -C "$prefix" apply --reverse --check "$patch" 2>/dev/null; then
+  git -C "$prefix" apply "$patch"
+fi
 cmake -S "$prefix/libs/libpcache" -B "$prefix/libs/libpcache/build"
 cmake --build "$prefix/libs/libpcache/build" --parallel 2
 cmake -S "$prefix/lazyfs" -B "$prefix/lazyfs/build" -DLAZYFS_BUILD_TESTS=OFF

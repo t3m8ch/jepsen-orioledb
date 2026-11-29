@@ -29,7 +29,9 @@ Vagrant.configure("2") do |config|
         ENV.fetch("LAB_APT_SNAPSHOT"), ENV.fetch("LAB_RUNTIME_PACKAGES")
       ]
       if i == 1
-        node.vm.provision "lazyfs", type: "shell", path: "provision-lazyfs.sh", run: "never"
+        patch = File.binread(File.join(__dir__, "patches/lazyfs-no-recursive-cache-lock.patch"))
+        node.vm.provision "lazyfs", type: "shell", path: "provision-lazyfs.sh", run: "never",
+                          args: [[patch].pack("m0")]
       end
     end
   end
