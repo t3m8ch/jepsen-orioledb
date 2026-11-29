@@ -109,34 +109,35 @@
           (db/check-cluster! {:engine engine})
           (is (= extension? (boolean (some #{create-extension} @statements)))))))))
 
-(deftest postgres-exit-script-is-installed-only-for-cache-loss
-  (doseq [enabled? [false true]]
-    (let [steps (atom [])
-          script (str db/prefix "/await-postgres-exit.sh")]
-      (with-redefs [page-stats/stop! (fn [])
-                    db/install! (fn [_] (swap! steps conj :install))
-                    cu/write-file! (fn [body path]
-                                     (is (str/starts-with? body "#!/bin/bash"))
-                                     (swap! steps conj [:write path]))
-                    page-stats/prepare! (fn [])
-                    db/setup-cluster! (fn [_] (swap! steps conj :cluster))
-                    c/exec (fn [& args] (swap! steps conj (vec args)))]
-        (jdb/setup! (db/database) {:lose-unfsynced-writes enabled?} "n1")
-        (when enabled?
-          (db/await-postgres-exit!)))
-      (is (= (if enabled?
-               [:install [:write script] :cluster [:timeout "10s" :bash script]]
-               [:install :cluster])
-             @steps)))))
+(deftest unsupported-cgroup-stops-setup-before-installing
+  (doseq [[fs kill? message] [["tmpfs" false #"cgroup v2"]
+                              ["cgroup2fs" false #"cgroup.kill"]]]
+    (with-redefs [c/exec (constantly fs)
+                  cu/exists? (constantly kill?)
+                  db/install! (fn [_] (is false "Must not install PostgreSQL"))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo message
+                            (jdb/setup! (db/database) {} "n1"))))))
 
-(deftest cache-loss-kill-clears-cache-after-exit
+(deftest cache-loss-kill-clears-cache-after-confirmed-exit
   (let [steps (atom [])
         database (db/database)]
-    (with-redefs [db/signal! #(swap! steps conj %)
-                  db/await-postgres-exit! #(swap! steps conj :exit)
-                  db/lose-unfsynced-writes! #(do (swap! steps conj :clear) :cache-cleared)]
+    (with-redefs [db/kill-postgres! #(swap! steps conj %)
+                  db/lose-unfsynced-writes! #(do (swap! steps conj :ack) :cache-cleared)]
       (is (= :cache-cleared (db/kill-with-cache-loss! database {} "n1")))
-      (is (= ["KILL" :exit :clear] @steps)))))
+      (is (= [:required :ack] @steps)))))
+
+(deftest unconfirmed-cgroup-exit-never-submits-cache-loss-request
+  (let [database (db/database)
+        timeout (ex-info "cgroup exit timed out" {:exit 124})]
+    (with-redefs [db/kill-postgres! (fn [mode]
+                                      (is (= :required mode))
+                                      (throw timeout))
+                  lazyfs/lose-unfsynced-writes! (fn [_] (is false "Must not write to FIFO"))
+                  db/start! (fn [_] (is false "Must not restart"))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"cgroup exit timed out"
+                            (db/kill-with-cache-loss! database {} "n1")))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot restart"
+                            (jdb/start! database {} "n1"))))))
 
 (deftest cache-loss-nemesis-intercepts-kill-and-delegates-start
   (let [database (db/database)
@@ -146,32 +147,29 @@
         steps (atom [])]
     (with-redefs [c/on-nodes (fn [test nodes f]
                                (into {} (map (fn [node] [node (f test node)])) nodes))
-                  db/signal! #(swap! steps conj %)
-                  db/await-postgres-exit! #(swap! steps conj :exit)
+                  db/kill-postgres! #(swap! steps conj %)
                   db/lose-unfsynced-writes! (constantly :cache-cleared)
                   db/start! (constantly :started)]
       (is (= {:f :kill :value {"n1" :cache-cleared}}
              (nem/invoke! wrapper test {:f :kill :value :all})))
-      (is (= ["KILL" :exit] @steps))
+      (is (= [:required] @steps))
       (is (= {:f :start :value {"n1" :started}}
              (nem/invoke! wrapper test {:f :start :value :all}))))))
 
 (deftest log-collection-kill-does-not-drop-cache
   (let [database (db/database)
         steps (atom [])]
-    (with-redefs [db/signal! #(swap! steps conj %)
-                  db/await-postgres-exit! #(swap! steps conj :exit)
+    (with-redefs [db/kill-postgres! #(swap! steps conj %)
                   db/lose-unfsynced-writes! #(swap! steps conj :clear)]
       (jdb/kill! database {:lose-unfsynced-writes true} "n1")
-      (is (= ["KILL"] @steps)))))
+      (is (= [:optional] @steps)))))
 
 (deftest unconfirmed-cache-loss-blocks-restart-and-retry-but-not-log-collection
   (let [database (db/database)
         test {:db database :nodes ["n1"] :lazyfs true :lose-unfsynced-writes true}
         steps (atom [])
         downloads (atom #{})]
-    (with-redefs [db/signal! #(swap! steps conj %)
-                  db/await-postgres-exit! #(swap! steps conj :exit)
+    (with-redefs [db/kill-postgres! #(swap! steps conj %)
                   db/lose-unfsynced-writes! #(do (swap! steps conj :clear)
                                                  (throw (ex-info "timeout" {})))
                   db/start! (constantly :started)
@@ -189,11 +187,29 @@
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Previous LazyFS cache loss"
                             (db/kill-with-cache-loss! database test "n1")))
       (core/snarf-logs! test)
-      (is (= ["KILL" :exit :clear "KILL"] @steps))
+      (is (= [:required :clear :optional] @steps))
       (is (contains? @downloads db/log-file))
       (is (contains? @downloads (:log-file db/pg-lazyfs)))
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot restart"
                             (jdb/start! database test "n1"))))))
+
+(deftest failed-ordinary-kill-does-not-report-the-old-cluster-ready
+  (let [database (db/database)]
+    (with-redefs [db/kill-postgres! (fn [_] (throw (ex-info "kill failed" {})))
+                  db/start! (fn [_] (is false "Must not probe the old cluster"))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"kill failed"
+                            (jdb/kill! database {} "n1")))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot restart"
+                            (jdb/start! database {} "n1"))))))
+
+(deftest readiness-retries-a-transient-jdbc-failure
+  (let [test {:data-host "guest"}
+        probes (atom [])]
+    (with-redefs [db/sql! (fn [opts statement]
+                            (when (= 1 (count (swap! probes conj [opts statement])))
+                              (throw (java.sql.SQLException. "not ready"))))]
+      (db/await-sql! test)
+      (is (= [[test "SELECT 1"] [test "SELECT 1"]] @probes)))))
 
 (deftest cache-drop-waits-for-log-appended-after-request
   (let [steps (atom [])]

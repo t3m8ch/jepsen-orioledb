@@ -11,11 +11,15 @@
             [jepsen.lazyfs :as lazyfs]
             [jepsen.orioledb.page-stats :as page-stats]
             [jepsen.postgres.client :as pg-client]
+            [jepsen.util :as util]
             [next.jdbc :as jdbc]
-            [next.jdbc.result-set :as rs]))
+            [next.jdbc.result-set :as rs])
+  (:import (java.sql SQLException)))
 
 (def prefix "/opt/jepsen/pgsql")
-(def ^:private await-postgres-exit-script (str prefix "/await-postgres-exit.sh"))
+(def ^:private postgres-unit "jepsen-postgresql.service")
+(def ^:private postgres-slice "system.slice")
+(def ^:private cgroup-slice (str "/sys/fs/cgroup/" postgres-slice))
 (def data-dir "/var/lib/jepsen/pgdata")
 (def log-dir "/var/log/jepsen")
 (def log-file (str log-dir "/postgresql.log"))
@@ -32,27 +36,75 @@
     (jdbc/execute-one! conn [statement]
                        {:builder-fn rs/as-unqualified-lower-maps})))
 
-(defn running? []
-  (and (cu/exists? (binary "pg_ctl"))
-       (= "running"
-          (c/sudo "postgres"
-                  (c/exec :bash :-c
-                          (str "if " (binary "pg_ctl") " -D " data-dir
-                               " status >/dev/null 2>&1; then echo running; else echo stopped; fi"))))))
+(defn check-cgroup! []
+  (when-not (= "cgroup2fs" (c/exec :stat :-f :-c "%T" "/sys/fs/cgroup"))
+    (throw (ex-info "The guest must use cgroup v2 for PostgreSQL faults" {})))
+  (when-not (c/su (cu/exists? (str cgroup-slice "/cgroup.kill")))
+    (throw (ex-info "The guest must support cgroup.kill for PostgreSQL faults"
+                    {:slice cgroup-slice}))))
 
-(defn signal! [signal]
-  ;; Every PostgreSQL process in this dedicated VM belongs to this installation.
-  ;; Restrict the match by both user and executable command name.
-  (c/su
-   (c/exec :bash :-c
-           (str "pkill -" signal " -u postgres -x postgres || test \"$?\" = 1"))))
+(defn- unit-state []
+  (c/su (c/exec :systemctl :show "--property=ActiveState" :--value postgres-unit)))
+
+(defn- freeze! [action]
+  (when (= "active" (unit-state))
+    (c/su (c/exec :systemctl action postgres-unit))))
+
+(defn- stop-unit! []
+  (try+ (c/su (c/exec :systemctl :stop postgres-unit))
+        (catch [:exit 5] _ nil))) ; Transient unit already collected or never started.
+
+(defn- assert-no-legacy-postmaster! []
+  ;; An interrupted run from before the transient unit may still own PGDATA.
+  (when (and (cu/exists? (binary "pg_ctl"))
+             (c/sudo "postgres"
+                     (try+ (c/exec (binary "pg_ctl") :-D data-dir :status)
+                           true
+                           (catch [:exit 3] _ false) ; Not running.
+                           (catch [:exit 4] _ false)))) ; No accessible PGDATA.
+    (throw (ex-info "PGDATA is still in use outside the test service; stop the previous lab cluster before retrying"
+                    {:data-dir data-dir}))))
+
+(defn kill-postgres! [mode]
+  (let [evidence (c/su
+                  (c/exec :timeout "10s" :bash :-c
+                          (slurp (io/resource "kill-postgres-cgroup.sh"))
+                          "bash" (name mode) (str cgroup-slice "/" postgres-unit)))]
+    (when-not (str/blank? evidence)
+      (info evidence)
+      ;; No processes remain; wait for systemd to finish deactivating the unit.
+      (stop-unit!))))
+
+(defn await-sql! [test]
+  (util/timeout 60000 (throw (ex-info "PostgreSQL SELECT 1 readiness deadline exceeded" {}))
+                (loop [attempt 1]
+                  (when-let [failure (try
+                                       (sql! test "SELECT 1")
+                                       nil
+                                       (catch SQLException e e))]
+                    (when (= attempt 60)
+                      (throw (ex-info "PostgreSQL SELECT 1 readiness attempts exhausted" {} failure)))
+                    (Thread/sleep 1000)
+                    (recur (inc attempt))))))
 
 (defn start! [test]
-  (signal! "CONT")
-  (when-not (running?)
-    (c/sudo "postgres"
-            (c/exec (binary "pg_ctl") :-D data-dir :-l log-file :-w :-t 60 :start)))
-  (sql! test "SELECT 1"))
+  (if (= "active" (unit-state))
+    (c/su (c/exec :systemctl :thaw postgres-unit))
+    (do
+      ;; Synchronize with systemd's stop processing after an external cgroup.kill.
+      (stop-unit!)
+      (c/su (c/exec :systemd-run (str "--unit=" postgres-unit) :--collect
+                    (str "--slice=" postgres-slice) "--uid=postgres" "--gid=postgres"
+                    "--property=Type=exec" "--property=Restart=no"
+                    "--property=KillSignal=SIGQUIT" "--property=KillMode=mixed"
+                    "--property=TimeoutStopSec=60s"
+                    (str "--property=StandardOutput=append:" log-file)
+                    "--property=StandardError=inherit"
+                    (binary "postgres") :-D data-dir))
+      (info "Started transient PostgreSQL service" postgres-unit)))
+  (await-sql! test)
+  (info "PostgreSQL ready: SELECT 1 succeeded")
+  :ready)
 
 (defn check-runtime! [facts]
   (let [release (c/exec :bash :-c ". /etc/os-release; printf '%s' \"$VERSION_ID\"")
@@ -142,10 +194,6 @@ log_line_prefix = '%m [%p] '
     ;; Unmount normally and propagate failures before deleting the backing store.
     (c/sudo (:user pg-lazyfs) (c/exec :fusermount3 :-u data-dir))))
 
-(defn await-postgres-exit! []
-  (c/su
-   (c/exec :timeout "10s" :bash await-postgres-exit-script)))
-
 (defn lose-unfsynced-writes! []
   (let [log (:log-file pg-lazyfs)
         offset (inc (parse-long (c/exec :stat :-c "%s" log)))]
@@ -156,6 +204,7 @@ log_line_prefix = '%m [%p] '
             (str "until tail -c \"+$1\" -- \"$2\" | grep -Fq -- 'cache is cleared.'; "
                  "do sleep 0.1; done")
             "bash" offset log)
+    (info "LazyFS acknowledged cache drop")
     :cache-cleared))
 
 (defn setup-cluster! [test]
@@ -183,55 +232,58 @@ log_line_prefix = '%m [%p] '
     "Kills PostgreSQL and waits for LazyFS to confirm the cache drop."))
 
 (defn database []
-  (let [unconfirmed-nodes (atom #{})]
+  (let [lifecycle (Object.)
+        unconfirmed-nodes (atom #{})]
     (reify
       db/DB
       (setup! [_ test node]
-        (swap! unconfirmed-nodes disj node)
-        (page-stats/stop!)
-        (install! test)
-        (when (:lose-unfsynced-writes test)
-          (c/su
-           (cu/write-file! (slurp (io/resource "await-postgres-exit.sh"))
-                           await-postgres-exit-script)))
-        (page-stats/prepare!)
-        (setup-cluster! test))
+        (locking lifecycle
+          (check-cgroup!)
+          (page-stats/stop!)
+          (install! test)
+          (page-stats/prepare!)
+          (setup-cluster! test)
+          (swap! unconfirmed-nodes disj node)))
       (teardown! [_ _test _node]
-        (page-stats/stop!)
-        (signal! "CONT")
-        (when (running?)
-          (c/sudo "postgres"
-                  (c/exec (binary "pg_ctl") :-D data-dir :-m :immediate :-w :-t 60 :stop)))
-        (signal! "KILL")
-        ;; Also clean up a mount left by an interrupted run without --lazyfs.
-        (unmount-pgdata!)
-        ;; Jepsen collects LogFiles before this teardown. Keep logs for diagnostics.
-        (c/su (c/exec :rm :-rf data-dir (:lazyfs-dir pg-lazyfs) prefix archive)))
+        (locking lifecycle
+          (page-stats/stop!)
+          (stop-unit!)
+          (assert-no-legacy-postmaster!)
+          ;; Also clean up a mount left by an interrupted run without --lazyfs.
+          (unmount-pgdata!)
+          ;; Jepsen collects LogFiles before this teardown. Keep logs for diagnostics.
+          (c/su (c/exec :rm :-rf data-dir (:lazyfs-dir pg-lazyfs) prefix archive))))
 
       db/Kill
       (start! [_ test node]
-        (when (contains? @unconfirmed-nodes node)
-          (throw (ex-info "Cannot restart PostgreSQL after unconfirmed LazyFS cache loss"
-                          {:node node})))
-        (start! test))
-      (kill! [_ _test _node]
-        (signal! "KILL"))
+        (locking lifecycle
+          (when (contains? @unconfirmed-nodes node)
+            (throw (ex-info "Cannot restart PostgreSQL after unconfirmed exit or LazyFS cache loss"
+                            {:node node})))
+          (start! test)))
+      (kill! [_ _test node]
+        (locking lifecycle
+          (try
+            (kill-postgres! :optional)
+            (catch Exception e
+              (swap! unconfirmed-nodes conj node)
+              (throw e)))))
 
       CacheLoss
-      (kill-with-cache-loss! [this test node]
-        ;; A timed-out request may still complete. Never mistake its ACK for a new one.
-        (when (contains? @unconfirmed-nodes node)
-          (throw (ex-info "Previous LazyFS cache loss was not confirmed" {:node node})))
-        (swap! unconfirmed-nodes conj node)
-        (db/kill! this test node)
-        (await-postgres-exit!)
-        (let [result (lose-unfsynced-writes!)]
-          (swap! unconfirmed-nodes disj node)
-          result))
+      (kill-with-cache-loss! [_ _test node]
+        (locking lifecycle
+          ;; A timed-out request may still complete. Never mistake its ACK for a new one.
+          (when (contains? @unconfirmed-nodes node)
+            (throw (ex-info "Previous LazyFS cache loss or cgroup exit was not confirmed" {:node node})))
+          (swap! unconfirmed-nodes conj node)
+          (kill-postgres! :required)
+          (let [result (lose-unfsynced-writes!)]
+            (swap! unconfirmed-nodes disj node)
+            result)))
 
       db/Pause
-      (pause! [_ _test _node] (signal! "STOP"))
-      (resume! [_ _test _node] (signal! "CONT"))
+      (pause! [_ _test _node] (locking lifecycle (freeze! :freeze)))
+      (resume! [_ _test _node] (locking lifecycle (freeze! :thaw)))
 
       db/LogFiles
       (log-files [_ test _node]
