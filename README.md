@@ -88,6 +88,19 @@ mise run vm:halt
 mise run vm:destroy
 ```
 
+### Start selected VMs
+
+Pass one or more names from `n1` through `n5` after `--`:
+
+```sh
+mise run vm:up -- n1      # Start only n1
+mise run vm:up -- n1 n3   # Start only n1 and n3
+mise run vm:up            # Start all five VMs
+```
+
+When you pass names, the other VMs keep their current state. Use
+`mise run vm:status` to see the state of all five VMs.
+
 ### Open a VM shell
 
 Select any VM from `n1` through `n5`:
