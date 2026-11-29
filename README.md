@@ -1,6 +1,6 @@
 # OrioleDB + Jepsen: Local Testbed
 
-Five identical Debian 12 VMs running under libvirt/KVM, PostgreSQL 17 + OrioleDB built in
+Five Debian 12 VMs running under libvirt/KVM, PostgreSQL 17 + OrioleDB built in
 rootless Podman, and Jepsen running on the controlling Linux host. Jepsen currently uses
 **only n1**. There is no replication, failover, or topology selection.
 PostgreSQL runs directly in the VM, without a container.
@@ -101,6 +101,36 @@ mise run vm:up            # Start all five VMs
 When you pass names, the other VMs keep their current state. Use
 `mise run vm:status` to see the state of all five VMs.
 
+### Change the RAM of a VM
+
+Each VM defaults to 1536 MiB. Set `LAB_N1_MEMORY_MIB` through
+`LAB_N5_MEMORY_MIB` to override individual VMs. Each value must be a positive
+whole number in MiB, with no unit suffix.
+
+For an existing VM, shut it down first if it's running. Then start only that
+VM with the override:
+
+```sh
+mise run vm:halt -- n1  # Skip if n1 is already shut off.
+LAB_N1_MEMORY_MIB=3072 mise run vm:up -- n1 --no-provision
+```
+
+This keeps n1's disk and leaves the other VMs alone. `vm:up` does not restart a
+running VM or change its RAM. For a new VM, omit `--no-provision` so it gets
+provisioned on first boot.
+
+Check the libvirt allocation and what the guest sees:
+
+```sh
+LC_ALL=C virsh -c qemu:///system dominfo jepsen-orioledbn1 | grep 'Max memory'
+mise exec -- python3 scripts/lab.py --no-lock vagrant ssh n1 -c 'grep ^MemTotal: /proc/meminfo'
+```
+
+For 3072 MiB, libvirt should report 3145728 KiB. The guest's `MemTotal` is
+usually lower because some memory is reserved. Pass the override on each boot
+that should use it, or export it in your shell. To return to 1536 MiB, unset
+it and shut down and start the VM again.
+
 ### Open a VM shell
 
 Select any VM from `n1` through `n5`:
@@ -148,14 +178,27 @@ mise run vm:reset
 
 Both commands hold the shared lab lock throughout. `vm:snapshot` shuts down all
 five VMs, creates internal qcow2 snapshots named `jepsen-baseline` through libvirt,
-and starts the VMs again without provisioning. Only disk state is captured, not RAM.
-The baseline includes Vagrant's already-installed SSH key.
+and starts the VMs again without provisioning. The baseline saves the disks and
+libvirt domain settings (including the configured RAM), but not the contents of
+RAM. The disks include Vagrant's already-installed SSH key.
 
 `vm:reset` checks all five snapshots and VM identities before changing anything,
 forcibly powers off the VMs (including unresponsive guests), restores the snapshots,
 and starts all five without provisioning. **All guest changes since the baseline
 are lost**, including test data and guest logs. Host build caches and `jepsen/store/`
 are retained. Reset can be repeated; it never creates a missing baseline implicitly.
+
+Libvirt restores the saved RAM setting with the domain, then Vagrant applies the
+current per-VM configuration when it boots. Pass the override to the reset itself
+so the VM boots with it; without an override it boots with 1536 MiB, even if the
+baseline was captured with a different allocation:
+
+```sh
+LAB_N1_MEMORY_MIB=3072 mise run vm:reset
+```
+
+If you already reset without the override, shut down and start just that VM as
+shown in [Change the RAM of a VM](#change-the-ram-of-a-vm). No new baseline is needed.
 
 After changing provisioning, prepare clean VMs and explicitly refresh the baseline:
 
@@ -256,8 +299,8 @@ To view the results, run `lein run serve` from `jepsen/`.
 ## Project Layout
 
 - `mise.toml`: tool versions, pinned build inputs, and tasks.
-- `infra/Vagrantfile`: exactly five VMs, each with 2 vCPUs and 1536 MiB of RAM; the
-  Debian box version and SHA256, networks, and provisioner invocation.
+- `infra/Vagrantfile`: five VMs, each with 2 vCPUs and 1536 MiB of RAM by default;
+  the Debian box version and SHA256, networks, and provisioner invocation.
 - `infra/provision.sh`: one script for all VMs, safe to run repeatedly. It installs runtime packages,
   process-management tools, users, and sudo. It also installs GCC,
   `wget`, and `ntpdate`, which are required by the standard upstream nemesis setup. It does not install PostgreSQL.
