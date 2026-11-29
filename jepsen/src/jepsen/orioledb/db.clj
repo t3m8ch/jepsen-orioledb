@@ -16,7 +16,7 @@
             [next.jdbc.result-set :as rs]))
 
 (def prefix "/opt/jepsen/pgsql")
-(def ^:private await-postgres-exit-script (str prefix "/await-postgres-exit.sh"))
+(def ^:private kill-and-await-postgres-exit-script (str prefix "/kill-and-await-postgres-exit.sh"))
 (def data-dir "/var/lib/jepsen/pgdata")
 (def log-dir "/var/log/jepsen")
 (def log-file (str log-dir "/postgresql.log"))
@@ -143,9 +143,9 @@ log_line_prefix = '%m [%p] '
     ;; Unmount normally and propagate failures before deleting the backing store.
     (c/sudo (:user pg-lazyfs) (c/exec :fusermount3 :-u data-dir))))
 
-(defn await-postgres-exit! []
+(defn kill-and-await-postgres-exit! []
   (c/su
-   (c/exec :timeout "10s" :bash await-postgres-exit-script)))
+   (c/exec :timeout "10s" :bash kill-and-await-postgres-exit-script)))
 
 (defn- try-pg-ctl-stop! []
   (let [pg-ctl (binary "pg_ctl")]
@@ -174,7 +174,7 @@ log_line_prefix = '%m [%p] '
                 (throw (ex-info "PostgreSQL exit verification timed out; leaving PGDATA intact" {}))
                 (c/su
                  (c/exec :timeout :-k "1s" "10s" :bash :-c
-                         (slurp (io/resource "await-postgres-exit.sh"))))))
+                         (slurp (io/resource "kill-and-await-postgres-exit.sh"))))))
 
 (defn lose-unfsynced-writes! []
   (let [log (:log-file pg-lazyfs)
@@ -228,8 +228,8 @@ log_line_prefix = '%m [%p] '
         (install! test)
         (when (:lose-unfsynced-writes test)
           (c/su
-           (cu/write-file! (slurp (io/resource "await-postgres-exit.sh"))
-                           await-postgres-exit-script)))
+           (cu/write-file! (slurp (io/resource "kill-and-await-postgres-exit.sh"))
+                           kill-and-await-postgres-exit-script)))
         (page-stats/prepare!)
         (setup-cluster! test))
       (teardown! [_ _test _node]
@@ -252,13 +252,12 @@ log_line_prefix = '%m [%p] '
         (signal! "KILL"))
 
       CacheLoss
-      (kill-with-cache-loss! [this test node]
+      (kill-with-cache-loss! [_ _test node]
         ;; A timed-out request may still complete. Never mistake its ACK for a new one.
         (when (contains? @unconfirmed-nodes node)
           (throw (ex-info "Previous LazyFS cache loss was not confirmed" {:node node})))
         (swap! unconfirmed-nodes conj node)
-        (db/kill! this test node)
-        (await-postgres-exit!)
+        (kill-and-await-postgres-exit!)
         (let [result (lose-unfsynced-writes!)]
           (swap! unconfirmed-nodes disj node)
           result))
