@@ -54,15 +54,20 @@
       (reset! conn (hold-snapshot! test))
       (assoc op :type :ok :value :acquired)
       (catch SQLException e
-        (assoc op :type :fail :value :failed
-               :error {:sql-state (.getSQLState e) :message (.getMessage e)})))))
+        (assoc op
+               :type :fail
+               :value :failed
+               :error {:sql-state (.getSQLState e)
+                       :message (.getMessage e)})))))
 
 (defrecord SnapshotClient [delegate workload conn]
   client/Client
   (open! [this test node]
     ;; The interpreter doesn't pass the worker ID to open!. Only open a workload
     ;; connection on workers that actually run workload operations (or setup).
-    (assoc this :workload (delay (client/open! delegate test node)) :conn (atom nil)))
+    (assoc this
+           :workload (delay (client/open! delegate test node))
+           :conn (atom nil)))
 
   (setup! [_ test] (client/setup! @workload test))
   (teardown! [_ test] (client/teardown! @workload test))
