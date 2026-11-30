@@ -114,10 +114,21 @@
    :concurrency 1 :key-count 10 :key-dist :uniform
    :max-txn-length 4 :max-writes-per-key 256})
 
+(deftest hold-snapshot-is-a-standalone-flag
+  (is (not (get-in (tools-cli/parse-opts [] cli/cli-opts) [:options :hold-snapshot])))
+  (doseq [[args faults] [[[] []] [["--nemesis" "kill,pause"] [:kill :pause]]]]
+    (let [{:keys [options errors]} (tools-cli/parse-opts (into ["--hold-snapshot"] args)
+                                                         cli/cli-opts)]
+      (is (empty? errors))
+      (is (true? (:hold-snapshot options)))
+      (is (= (set faults) (set (:nemesis options))))))
+  (doseq [old-value ["hold-snapshot" "kill,hold-snapshot"]]
+    (is (seq (:errors (tools-cli/parse-opts ["--nemesis" old-value] cli/cli-opts))))))
+
 (deftest snapshot-worker-does-not-block-faults-or-consume-workload-concurrency
   (with-redefs [cli/required-env environment
                 cli/artifact-checksum (constantly "checksum")]
-    (let [test (cli/orioledb-test (assoc trace-opts :nemesis [:kill :hold-snapshot]
+    (let [test (cli/orioledb-test (assoc trace-opts :nemesis [:kill] :hold-snapshot true
                                          :time-limit 30 :concurrency 1))
           ctx (gen/context test)
           ;; Both JDBC workers are busy; the nemesis can still issue a kill.
