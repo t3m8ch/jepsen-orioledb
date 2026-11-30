@@ -6,6 +6,8 @@
             [clojure.tools.cli :as tools-cli]
             [jepsen.cli :as jc]
             [jepsen.db :as db]
+            [jepsen.generator :as gen]
+            [jepsen.generator.context :as ctx]
             [jepsen.orioledb.cli :as cli]
             [jepsen.orioledb.db :as orioledb-db]
             [jepsen.postgres.client :as pg])
@@ -111,6 +113,22 @@
    :nemesis [] :nemesis-interval 5 :rate 10 :time-limit 1
    :concurrency 1 :key-count 10 :key-dist :uniform
    :max-txn-length 4 :max-writes-per-key 256})
+
+(deftest snapshot-worker-does-not-block-faults-or-consume-workload-concurrency
+  (with-redefs [cli/required-env environment
+                cli/artifact-checksum (constantly "checksum")]
+    (let [test (cli/orioledb-test (assoc trace-opts :nemesis [:kill :hold-snapshot]
+                                         :time-limit 30 :concurrency 1))
+          ctx (gen/context test)
+          ;; Both JDBC workers are busy; the nemesis can still issue a kill.
+          ctx (-> ctx (ctx/busy-thread 0 1) (ctx/busy-thread 0 0))
+          [sleep g] (gen/op (:generator test) test ctx)
+          ctx (ctx/free-thread ctx 2000000000 :nemesis)
+          [kill _] (gen/op g test ctx)]
+      (is (= 2 (:concurrency test)))
+      (is (= :sleep (:type sleep)))
+      (is (= :nemesis (:process kill)))
+      (is (= :kill (:f kill))))))
 
 (deftest tracing-defaults-sampling-and-preserves-explicit-interval
   (with-redefs [cli/required-env environment
