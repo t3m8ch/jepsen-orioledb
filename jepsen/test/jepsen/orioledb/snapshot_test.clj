@@ -1,4 +1,4 @@
-(ns jepsen.orioledb.nemesis-test
+(ns jepsen.orioledb.snapshot-test
   (:require [clojure.test :refer [deftest is]]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
@@ -7,7 +7,7 @@
             [jepsen.history :as h]
             [jepsen.postgres.client :as pg]
             [next.jdbc :as jdbc]
-            [jepsen.orioledb.nemesis :as orioledb-nemesis])
+            [jepsen.orioledb.snapshot :as snapshot])
   (:import (java.lang.reflect InvocationHandler Proxy)
            (java.sql Connection SQLException)))
 
@@ -29,7 +29,7 @@
         live (atom nil)
         opens (atom 0)
         test {:data-host "db"}
-        worker (client/open! (orioledb-nemesis/snapshot-client client/noop) test "db")
+        worker (client/open! (snapshot/snapshot-client client/noop) test "db")
         ensure! #(client/invoke! worker test {:type :invoke :f :ensure-snapshot})]
     (with-redefs [pg/open (fn [_ host]
                             (is (= "db" host))
@@ -59,7 +59,7 @@
 (deftest snapshot-timeline-checks-at-start-periodically-and-on-ready
   (let [test {:concurrency 2}
         context (gen/context test)
-        g (orioledb-nemesis/snapshot-generator 1)
+        g (snapshot/snapshot-generator 1)
         [startup g] (gen/op g test context)
         [periodic _] (gen/op g test context)
         event {:process :nemesis :type :info :f :start :value {"db" :ready}}
@@ -78,7 +78,7 @@
   (doseq [sql-state ["08003" "08006"]]
     (let [calls (atom [])
           conn (snapshot-connection calls (SQLException. "Connection lost" sql-state) nil)
-          worker (client/open! (orioledb-nemesis/snapshot-client client/noop) {} "db")]
+          worker (client/open! (snapshot/snapshot-client client/noop) {} "db")]
       (with-redefs [pg/open (constantly conn) jdbc/execute-one! (constantly nil)]
         (client/invoke! worker {} {:f :ensure-snapshot})
         (client/close! worker {})
@@ -88,7 +88,7 @@
 (deftest snapshot-acquisition-closes-a-connection-when-the-first-query-fails
   (let [calls (atom [])
         conn (snapshot-connection calls nil nil)
-        worker (client/open! (orioledb-nemesis/snapshot-client client/noop) {} "db")]
+        worker (client/open! (snapshot/snapshot-client client/noop) {} "db")]
     (with-redefs [pg/open (constantly conn)
                   jdbc/execute-one! (fn [_ _] (throw (SQLException. "Not ready" "57P03")))]
       (is (= :failed (:value (client/invoke! worker {} {:f :ensure-snapshot}))))
@@ -100,7 +100,7 @@
                    (check [_ _ history _]
                      (is (= [:append] (mapv :f history)))
                      {:valid? true :workload {:valid? true}}))
-        checker (orioledb-nemesis/snapshot-checker delegate)]
+        checker (snapshot/snapshot-checker delegate)]
     (doseq [[outcomes valid?] [[[:failed] :unknown]
                                [[:failed :acquired :retained] true]]]
       (let [history (h/history (into [{:type :invoke :process 0 :f :append}]

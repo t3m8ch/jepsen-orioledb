@@ -16,6 +16,7 @@
             [jepsen.orioledb.checker :as orioledb-checker]
             [jepsen.orioledb.nemesis :as orioledb-nemesis]
             [jepsen.orioledb.page-stats :as page-stats]
+            [jepsen.orioledb.snapshot :as snapshot]
             [jepsen.orioledb.db :as db])
   (:import (java.security MessageDigest)
            (java.util HexFormat)))
@@ -108,9 +109,9 @@
                            (gen/on-threads workload-threads generator)
                            fault-gen
                            (gen/time-limit time-limit
-                                           (orioledb-nemesis/snapshot-generator worker))))
-        (update :client orioledb-nemesis/snapshot-client)
-        (update :checker orioledb-nemesis/snapshot-checker))))
+                                           (snapshot/snapshot-generator worker))))
+        (update :client snapshot/snapshot-client)
+        (update :checker snapshot/snapshot-checker))))
 
 (defn- test-execution [{:keys [concurrency hold-snapshot nemesis rate time-limit] :as opts}
                        workload fault-pkg]
