@@ -360,7 +360,8 @@ replaces `.cache/artifacts/current/`. The full build log is stored in `.cache/bu
 `build-info.json` is also included in the installation archive. It contains revisions,
 build parameters, and exact runtime package versions. Traced builds also record
 `eviction_trace_patch_sha256`, the SHA-256 of the eviction-trace and undo-buffer-stats
-patch bytes concatenated in application order.
+patch bytes concatenated in application order. Opt-in forced undo builds also record
+`force_undo_eviction_patch_sha256` for their additional patch.
 
 This provides reproducibility of inputs and experimental conditions. Bit-for-bit identity
 of compilation results and the Jepsen concurrent schedule is not guaranteed.
@@ -554,3 +555,35 @@ pool has separate eviction and writeback counts; each undo bar sums its reason
 segments. The figures show bars and a zero baseline only for whole seconds covered by
 every node's log and sample window. Incomplete seconds are left blank. The JSONL keeps every parsed event, including duplicates and
 events outside that window.
+
+### Force undo eviction from SQL
+
+Build with `mise run build -- --force-undo-eviction` and create the OrioleDB
+extension in a fresh lab cluster using that build. This flag includes the trace
+patches. Neither the default build nor a trace-only build exposes this action,
+and no workload calls it automatically. The function owner can run it; `PUBLIC`
+has no execute privilege.
+
+```sql
+SELECT * FROM orioledb_force_undo_eviction('row', 65536);
+SELECT * FROM orioledb_force_undo_eviction('page', 65536);
+```
+
+Each call tries to free up to `max_bytes` (1 byte to 16 MiB) from the selected
+ring without crossing an active reservation. `freed_bytes` counts the advance
+of the ring's drain frontier, including undo that is no longer needed.
+`transferred_bytes` counts only retained undo copied to `o_buffers`. Neither
+count measures bytes on durable storage. The action does not request a
+checkpoint or fsync.
+
+| Status | Meaning |
+| --- | --- |
+| `transferred` | Freed ring space and copied retained undo. |
+| `discarded` | Freed ring space without copying retained undo. |
+| `contended` | The undo write lock was busy; both counts are zero. |
+| `no_eligible_range` | No range could be freed at the current frontier; both counts are zero. |
+
+The opt-in build runs a two-session smoke test: one session holds a snapshot
+and a sequential scan while the other generates and evicts row and page undo.
+It checks that the old snapshot still reads pre-change data and that draining
+again with no new undo reports `no_eligible_range`.
