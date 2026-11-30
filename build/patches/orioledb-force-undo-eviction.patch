@@ -1,0 +1,215 @@
+diff --git a/sql/orioledb--1.6--1.7_dev.sql b/sql/orioledb--1.6--1.7_dev.sql
+index f93c4fc..03d2586 100644
+--- a/sql/orioledb--1.6--1.7_dev.sql
++++ b/sql/orioledb--1.6--1.7_dev.sql
+@@ -66,3 +66,10 @@ RETURNS TABLE (
+     written_location numeric)
+ AS 'MODULE_PATHNAME'
+ VOLATILE LANGUAGE C;
++
++CREATE FUNCTION orioledb_force_undo_eviction(undo_type text, max_bytes bigint)
++RETURNS TABLE (status text, freed_bytes bigint, transferred_bytes bigint)
++AS 'MODULE_PATHNAME'
++LANGUAGE C VOLATILE STRICT PARALLEL UNSAFE;
++
++REVOKE EXECUTE ON FUNCTION orioledb_force_undo_eviction(text, bigint) FROM PUBLIC;
+diff --git a/src/transam/undo.c b/src/transam/undo.c
+index bc79e51..82ea677 100644
+--- a/src/transam/undo.c
++++ b/src/transam/undo.c
+@@ -66,6 +66,7 @@ static void reset_command_undo_locations(void);
+ PG_FUNCTION_INFO_V1(orioledb_undo_size);
+ PG_FUNCTION_INFO_V1(orioledb_get_undo_meta);
+ PG_FUNCTION_INFO_V1(orioledb_undo_buffer_stats);
++PG_FUNCTION_INFO_V1(orioledb_force_undo_eviction);
+ PG_FUNCTION_INFO_V1(orioledb_get_proc_retain_undo_locations);
+ PG_FUNCTION_INFO_V1(orioledb_slot_retain_undo_location);
+ PG_FUNCTION_INFO_V1(orioledb_insert_sys_xid_undo_location);
+@@ -1917,11 +1918,20 @@ flush_dirty_undo_range(UndoLogType undoType,
+ /*
+  * Evict some part of undo to the disk.
+  */
+-void
+-evict_undo_to_disk(UndoLogType undoType,
++typedef struct
++{
++	uint64		budget;
++	uint64		freed;
++	uint64		transferred;
++	bool		contended;
++} ForcedUndoEviction;
++
++static void
++evict_undo_to_disk_internal(UndoLogType undoType,
+ 				   UndoLocation targetUndoLocation,
+ 				   UndoLocation minProcReservedLocation,
+-				   bool attempt, const char *reason)
++				   bool attempt, const char *reason,
++							ForcedUndoEviction *forced)
+ {
+ 	UndoLocation retainUndoLocation,
+ 				writtenLocation,
+@@ -1935,7 +1945,11 @@ evict_undo_to_disk(UndoLogType undoType,
+ 	if (attempt)
+ 	{
+ 		if (!LWLockConditionalAcquire(&meta->undoWriteLock, LW_EXCLUSIVE))
++		{
++			if (forced)
++				forced->contended = true;
+ 			return;
++		}
+ 	}
+ 	else
+ 	{
+@@ -1944,19 +1958,32 @@ evict_undo_to_disk(UndoLogType undoType,
+ 
+ 	update_min_undo_locations(undoType, true, false);
+ 
+-	(void) check_reserved_undo_location(undoType, minProcReservedLocation,
+-										&tmpLocation, true);
++	writtenLocation = pg_atomic_read_u64(&meta->writtenLocation);
++	if (forced)
++	{
++		/* Use the reservation scan above, not a pre-lock estimate. */
++		minProcReservedLocation = pg_atomic_read_u64(&meta->minProcReservedLocation);
++		targetUndoLocation = writtenLocation + Min(forced->budget,
++												   minProcReservedLocation - writtenLocation);
++	}
++	else
++		(void) check_reserved_undo_location(undoType, minProcReservedLocation,
++											&tmpLocation, true);
+ 
+ 	retainUndoLocation = pg_atomic_read_u64(enable_rewind ? &meta->minRewindRetainLocation : &meta->minProcRetainLocation);
+ 
+ 	if (targetUndoLocation <= retainUndoLocation ||
+-		targetUndoLocation <= pg_atomic_read_u64(&meta->writtenLocation))
++		targetUndoLocation <= writtenLocation)
+ 	{
+-		/* We don't have to really write undo. */
+-		if (pg_atomic_read_u64(&meta->writeInProgressLocation) < retainUndoLocation)
++		/* We don't have to copy undo that is no longer retained. */
++		UndoLocation discardTo = forced ? Min(retainUndoLocation, targetUndoLocation) : retainUndoLocation;
++
++		if (pg_atomic_read_u64(&meta->writeInProgressLocation) < discardTo)
+ 		{
+-			pg_atomic_write_u64(&meta->writeInProgressLocation, retainUndoLocation);
+-			pg_atomic_write_u64(&meta->writtenLocation, retainUndoLocation);
++			pg_atomic_write_u64(&meta->writeInProgressLocation, discardTo);
++			pg_atomic_write_u64(&meta->writtenLocation, discardTo);
++			if (forced)
++				forced->freed = discardTo - writtenLocation;
+ 		}
+ 
+ 		pg_write_barrier();
+@@ -1976,12 +2003,14 @@ evict_undo_to_disk(UndoLogType undoType,
+ 	 * that needs undo space waits it out.  Cap it so the worst-case hold
+ 	 * stays bounded however large the buffer is configured.
+ 	 */
+-	writtenLocation = pg_atomic_read_u64(&meta->writtenLocation);
+ 	retainUndoLocation = Max(retainUndoLocation, writtenLocation);
+-	targetUndoLocation = Max(targetUndoLocation,
+-							 writtenLocation + Min(circularBufferSize / 20,
+-												   UNDO_EVICT_MAX_CHUNK));
+-	targetUndoLocation = Min(targetUndoLocation, minProcReservedLocation);
++	if (!forced)
++	{
++		targetUndoLocation = Max(targetUndoLocation,
++								 writtenLocation + Min(circularBufferSize / 20,
++													   UNDO_EVICT_MAX_CHUNK));
++		targetUndoLocation = Min(targetUndoLocation, minProcReservedLocation);
++	}
+ 
+ 	Assert(targetUndoLocation >= pg_atomic_read_u64(&meta->writeInProgressLocation));
+ 	pg_atomic_write_u64(&meta->writeInProgressLocation, targetUndoLocation);
+@@ -1993,9 +2022,12 @@ evict_undo_to_disk(UndoLogType undoType,
+ 
+ 	SpinLockRelease(&meta->minUndoLocationsMutex);
+ 
+-	minProcReservedLocation = pg_atomic_read_u64(&meta->minProcReservedLocation);
+-	if (minProcReservedLocation < targetUndoLocation)
+-		wait_for_reserved_location(undoType, targetUndoLocation + circularBufferSize);
++	if (!forced)
++	{
++		minProcReservedLocation = pg_atomic_read_u64(&meta->minProcReservedLocation);
++		if (minProcReservedLocation < targetUndoLocation)
++			wait_for_reserved_location(undoType, targetUndoLocation + circularBufferSize);
++	}
+ 
+ 
+ 	/*
+@@ -2056,6 +2088,12 @@ evict_undo_to_disk(UndoLogType undoType,
+ 
+ 	LWLockRelease(&meta->undoWriteLock);
+ 
++	if (forced)
++	{
++		forced->freed = targetUndoLocation - writtenLocation;
++		forced->transferred = targetUndoLocation - retainUndoLocation;
++	}
++
+ 	elog(DEBUG1, "orioledb_trace event=undo_ring_evict undo_type=%s reason=%s "
+ 		 "from=" UINT64_FORMAT " to=" UINT64_FORMAT " bytes=" UINT64_FORMAT,
+ 		 get_undo_type_name(undoType), reason,
+@@ -2063,6 +2101,16 @@ evict_undo_to_disk(UndoLogType undoType,
+ 		 targetUndoLocation - retainUndoLocation);
+ }
+ 
++void
++evict_undo_to_disk(UndoLogType undoType,
++				   UndoLocation targetUndoLocation,
++				   UndoLocation minProcReservedLocation,
++				   bool attempt, const char *reason)
++{
++	evict_undo_to_disk_internal(undoType, targetUndoLocation,
++								minProcReservedLocation, attempt, reason, NULL);
++}
++
+ /*
+  * Opportunistic undo eviction from a backend.
+  *
+@@ -4042,6 +4090,45 @@ orioledb_get_undo_meta(PG_FUNCTION_ARGS)
+ 	return (Datum) 0;
+ }
+ 
++Datum
++orioledb_force_undo_eviction(PG_FUNCTION_ARGS)
++{
++	char	   *type = text_to_cstring(PG_GETARG_TEXT_PP(0));
++	int64		budget = PG_GETARG_INT64(1);
++	UndoLogType undoType;
++	ForcedUndoEviction result = {0};
++	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
++	Datum		values[3];
++	bool		nulls[3] = {false};
++
++	orioledb_check_shmem();
++	if (strcmp(type, "row") == 0)
++		undoType = UndoLogRegular;
++	else if (strcmp(type, "page") == 0)
++		undoType = UndoLogRegularPageLevel;
++	else
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
++				 errmsg("undo type must be row or page")));
++
++	if (budget <= 0 || budget > UNDO_EVICT_MAX_CHUNK)
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
++				 errmsg("undo eviction budget must be between 1 and %d bytes",
++						(int) UNDO_EVICT_MAX_CHUNK)));
++
++	InitMaterializedSRF(fcinfo, 0);
++	result.budget = budget;
++	evict_undo_to_disk_internal(undoType, 0, 0, true, "forced", &result);
++	values[0] = CStringGetTextDatum(result.contended ? "contended" :
++								   result.freed == 0 ? "no_eligible_range" :
++								   result.transferred == 0 ? "discarded" : "transferred");
++	values[1] = Int64GetDatum((int64) result.freed);
++	values[2] = Int64GetDatum((int64) result.transferred);
++	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
++	return (Datum) 0;
++}
++
+ /* Preserve the full unsigned range of an undo location in SQL. */
+ static Datum
+ undo_location_to_numeric_datum(UndoLocation location)
