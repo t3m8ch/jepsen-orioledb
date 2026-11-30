@@ -54,17 +54,6 @@
   (try+ (c/su (c/exec :systemctl :stop postgres-unit))
         (catch [:exit 5] _ nil))) ; Transient unit already collected or never started.
 
-(defn- assert-no-legacy-postmaster! []
-  ;; An interrupted run from before the transient unit may still own PGDATA.
-  (when (and (cu/exists? (binary "pg_ctl"))
-             (c/sudo "postgres"
-                     (try+ (c/exec (binary "pg_ctl") :-D data-dir :status)
-                           true
-                           (catch [:exit 3] _ false) ; Not running.
-                           (catch [:exit 4] _ false)))) ; No accessible PGDATA.
-    (throw (ex-info "PGDATA is still in use outside the test service; stop the previous lab cluster before retrying"
-                    {:data-dir data-dir}))))
-
 (defn kill-postgres! [mode]
   (let [evidence (c/su
                   (c/exec :timeout "10s" :bash :-c
@@ -248,7 +237,6 @@ log_line_prefix = '%m [%p] '
         (locking lifecycle-lock
           (page-stats/stop!)
           (stop-unit!)
-          (assert-no-legacy-postmaster!)
           ;; Also clean up a mount left by an interrupted run without --lazyfs.
           (unmount-pgdata!)
           ;; Jepsen collects LogFiles before this teardown. Keep logs for diagnostics.
