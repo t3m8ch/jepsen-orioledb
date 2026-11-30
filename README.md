@@ -570,7 +570,9 @@ SELECT * FROM orioledb_force_undo_eviction('page', 65536);
 ```
 
 Each call tries to free up to `max_bytes` (1 byte to 16 MiB) from the selected
-ring without crossing an active reservation. `freed_bytes` counts the advance
+ring without crossing an active reservation. It rounds the target down to an
+8-byte boundary on this build and reports no progress if the target cannot
+advance. `freed_bytes` counts the advance
 of the ring's drain frontier, including undo that is no longer needed.
 `transferred_bytes` counts only retained undo copied to `o_buffers`. Neither
 count measures bytes on durable storage. The action does not request a

@@ -14,7 +14,7 @@ index f93c4fc..03d2586 100644
 +
 +REVOKE EXECUTE ON FUNCTION orioledb_force_undo_eviction(text, bigint) FROM PUBLIC;
 diff --git a/src/transam/undo.c b/src/transam/undo.c
-index bc79e51..82ea677 100644
+index bc79e51..06dd55c 100644
 --- a/src/transam/undo.c
 +++ b/src/transam/undo.c
 @@ -66,6 +66,7 @@ static void reset_command_undo_locations(void);
@@ -61,7 +61,7 @@ index bc79e51..82ea677 100644
  	}
  	else
  	{
-@@ -1944,19 +1958,32 @@ evict_undo_to_disk(UndoLogType undoType,
+@@ -1944,19 +1958,33 @@ evict_undo_to_disk(UndoLogType undoType,
  
  	update_min_undo_locations(undoType, true, false);
  
@@ -72,8 +72,9 @@ index bc79e51..82ea677 100644
 +	{
 +		/* Use the reservation scan above, not a pre-lock estimate. */
 +		minProcReservedLocation = pg_atomic_read_u64(&meta->minProcReservedLocation);
-+		targetUndoLocation = writtenLocation + Min(forced->budget,
-+												   minProcReservedLocation - writtenLocation);
++		/* Do not split an aligned, mutable undo field at the drain frontier. */
++		targetUndoLocation = MAXALIGN_DOWN(writtenLocation +
++										  Min(forced->budget, minProcReservedLocation - writtenLocation));
 +	}
 +	else
 +		(void) check_reserved_undo_location(undoType, minProcReservedLocation,
@@ -101,7 +102,7 @@ index bc79e51..82ea677 100644
  		}
  
  		pg_write_barrier();
-@@ -1976,12 +2003,14 @@ evict_undo_to_disk(UndoLogType undoType,
+@@ -1976,12 +2004,14 @@ evict_undo_to_disk(UndoLogType undoType,
  	 * that needs undo space waits it out.  Cap it so the worst-case hold
  	 * stays bounded however large the buffer is configured.
  	 */
@@ -121,7 +122,7 @@ index bc79e51..82ea677 100644
  
  	Assert(targetUndoLocation >= pg_atomic_read_u64(&meta->writeInProgressLocation));
  	pg_atomic_write_u64(&meta->writeInProgressLocation, targetUndoLocation);
-@@ -1993,9 +2022,12 @@ evict_undo_to_disk(UndoLogType undoType,
+@@ -1993,9 +2023,12 @@ evict_undo_to_disk(UndoLogType undoType,
  
  	SpinLockRelease(&meta->minUndoLocationsMutex);
  
@@ -137,7 +138,7 @@ index bc79e51..82ea677 100644
  
  
  	/*
-@@ -2056,6 +2088,12 @@ evict_undo_to_disk(UndoLogType undoType,
+@@ -2056,6 +2089,12 @@ evict_undo_to_disk(UndoLogType undoType,
  
  	LWLockRelease(&meta->undoWriteLock);
  
@@ -150,7 +151,7 @@ index bc79e51..82ea677 100644
  	elog(DEBUG1, "orioledb_trace event=undo_ring_evict undo_type=%s reason=%s "
  		 "from=" UINT64_FORMAT " to=" UINT64_FORMAT " bytes=" UINT64_FORMAT,
  		 get_undo_type_name(undoType), reason,
-@@ -2063,6 +2101,16 @@ evict_undo_to_disk(UndoLogType undoType,
+@@ -2063,6 +2102,16 @@ evict_undo_to_disk(UndoLogType undoType,
  		 targetUndoLocation - retainUndoLocation);
  }
  
@@ -167,7 +168,7 @@ index bc79e51..82ea677 100644
  /*
   * Opportunistic undo eviction from a backend.
   *
-@@ -4042,6 +4090,45 @@ orioledb_get_undo_meta(PG_FUNCTION_ARGS)
+@@ -4042,6 +4091,45 @@ orioledb_get_undo_meta(PG_FUNCTION_ARGS)
  	return (Datum) 0;
  }
  
