@@ -97,13 +97,13 @@
                         (map :value)
                         frequencies)
             snapshot-result (assoc (select-keys counts [:acquired :retained :failed])
-                                   :valid? (if (pos? (get counts :acquired 0)) true :unknown))]
-        ;; Keep the control worker in the stored history but out of workload statistics.
-        (let [results (checker/check delegate test
-                                     (h/filter (complement snapshot-op?) history) opts)]
-          (assoc results
-                 :snapshot snapshot-result
-                 :valid? (checker/merge-valid [(:valid? results) (:valid? snapshot-result)])))))))
+                                   :valid? (if (pos? (get counts :acquired 0)) true :unknown))
+            ;; Keep the control worker in the stored history but out of workload statistics.
+            results (checker/check delegate test
+                                   (h/filter (complement snapshot-op?) history) opts)]
+        (assoc results
+               :snapshot snapshot-result
+               :valid? (checker/merge-valid [(:valid? results) (:valid? snapshot-result)]))))))
 
 (def ^:private snapshot-check-interval (gen/secs->nanos 2))
 
