@@ -65,11 +65,11 @@
 
 (def workloads-builders (sql/workloads {:open open :error-fn pg-client/error-fn}))
 
-(defn- fault-package [opts database faults]
-  (when-let [db-faults (not-empty (disj faults :hold-snapshot))]
+(defn- fault-package [opts database]
+  (when-let [faults (not-empty (set (:nemesis opts)))]
     (cond->
      (nc/db-package {:db database
-                     :faults db-faults
+                     :faults faults
                      :pause {:targets [:all]}
                      :kill {:targets [:all]}
                      :interval (:nemesis-interval opts)})
@@ -112,16 +112,15 @@
         (update :client orioledb-nemesis/snapshot-client)
         (update :checker orioledb-nemesis/snapshot-checker))))
 
-(defn- test-execution [{:keys [concurrency nemesis rate time-limit] :as opts}
+(defn- test-execution [{:keys [concurrency hold-snapshot nemesis rate time-limit] :as opts}
                        workload fault-pkg]
-  (let [hold-snapshot? (some #{:hold-snapshot} nemesis)
-        fault-gen (fault-generator time-limit fault-pkg hold-snapshot?)
+  (let [fault-gen (fault-generator time-limit fault-pkg hold-snapshot)
         fault-pkg (or fault-pkg (nc/compose-packages []))
         traffic {:concurrency concurrency
                  :client (:client workload)
                  :checker (test-checker workload fault-pkg)
                  :generator (gen/stagger (/ rate) (:generator workload))}
-        traffic (if hold-snapshot?
+        traffic (if hold-snapshot
                   (with-snapshot-worker traffic fault-gen time-limit)
                   (update traffic :generator #(gen/any (gen/clients %) fault-gen)))
         recovery-time (if (seq nemesis) 10 0)]
@@ -144,7 +143,7 @@
         database (db/database)
         make-workload (workloads-builders (:workload opts))
         workload (make-workload opts)
-        fault-pkg (fault-package opts database (set (:nemesis opts)))]
+        fault-pkg (fault-package opts database)]
     (merge tests/noop-test opts
            {:name (str (name engine) "-" (name (:workload opts)) "-" (name (:isolation opts)))
             :nodes [host]
@@ -173,11 +172,12 @@
      :default :append
      :parse-fn keyword
      :validate [workloads-builders (cli/one-of workloads-builders)]]
-    [nil "--nemesis FAULTS" "Comma-separated faults: kill, pause, hold-snapshot; or none"
+    [nil "--nemesis FAULTS" "Comma-separated faults: kill, pause; or none"
      :default []
      :parse-fn pg-cli/parse-nemesis-spec
-     :validate [#(every? #{:kill :pause :hold-snapshot} %)
-                "Supported faults: kill, pause, hold-snapshot"]]
+     :validate [#(every? #{:kill :pause} %)
+                "Supported faults: kill, pause"]]
+    [nil "--hold-snapshot" "Hold a read-only snapshot and reacquire it after connection loss"]
     [nil "--postgres-user USER" "Database user" :default "postgres"]
     [nil "--postgres-port PORT" "Database port" :default 5432 :parse-fn parse-long]
     [nil "--postgres-sslmode MODE" "JDBC SSL mode" :default "disable"]
