@@ -283,13 +283,21 @@ that page eviction occurred; verify eviction when interpreting the run.
 Arguments after `--` are passed to Jepsen. Upstream SQL workloads are available,
 for example `--workload append`, `rw`, `internal`, `internal-sim`, and `default-value`.
 The isolation level and expected model are set using the standard `--isolation` and
-`--expected-consistency-model` options. Available faults are `none`, `kill`, `pause`,
-and `kill,pause`. After injecting faults, the generator clears them and resumes the workload
+`--expected-consistency-model` options. Available faults are `kill`, `pause`, and `hold-snapshot`. Use a comma-separated
+list to combine them, or `none` to run without faults. After injecting faults, the generator clears them and resumes the workload
 to verify recovery. The guest needs systemd and cgroup v2 with `cgroup.kill`.
 Jepsen runs PostgreSQL in a transient service without automatic restart and waits
 for `SELECT 1` before reporting it ready. `kill` sends SIGKILL to the test
 PostgreSQL cgroup, including its backends. It does not simulate VM power loss or
 clear the LazyFS cache unless `--lose-unfsynced-writes` is set.
+
+With the `append` workload, `--nemesis kill,hold-snapshot` holds a read-only,
+repeatable-read transaction on `txn0`. A separate worker checks it at startup,
+after PostgreSQL reports ready, and every two seconds. A check keeps a live
+snapshot in place and retries acquisition if the session was lost. Look for
+`:ensure-snapshot` with `:acquired`, `:retained`, or `:failed` in the history;
+the run reports snapshot coverage as unknown if it never acquired one.
+
 The `--node` / `--nodes` options do not switch nodes: only n1 from Vagrant is used.
 SSH access is taken from `vagrant ssh-config n1`, including the Vagrant-generated
 key. JDBC connects to `192.168.77.11`.

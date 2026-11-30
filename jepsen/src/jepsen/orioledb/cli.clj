@@ -88,17 +88,33 @@
                    (if (:lose-unfsynced-writes opts)
                      (update pkg :nemesis orioledb-nemesis/wrap-cache-loss-kill database)
                      pkg)))
-        snapshot-pkg (when (faults :hold-snapshot)
-                       (orioledb-nemesis/snapshot-package))
-        combined (nc/compose-packages (remove nil? [db-pkg snapshot-pkg]))
-        nemesis (if snapshot-pkg
-                  (assoc combined :generator
-                         (gen/phases
-                          (:generator snapshot-pkg)
-                          (if db-pkg
-                            (:generator db-pkg)
-                            (gen/sleep (:time-limit opts)))))
-                  combined)]
+        snapshot? (faults :hold-snapshot)
+        ;; Jepsen 0.3.15 has one nemesis worker. Reserve one extra client
+        ;; worker for snapshot I/O so the fault worker never waits on it.
+        snapshot-worker (when snapshot? (or (:concurrency opts) 1))
+        nemesis (or db-pkg (nc/compose-packages []))
+        workload-gen (gen/stagger (/ (:rate opts)) (:generator workload))
+        ;; Give the initial acquisition a head start without waiting for JDBC.
+        db-gen (gen/phases
+                (gen/time-limit (:time-limit opts)
+                                (cond->> (:generator nemesis)
+                                  (and snapshot? db-pkg) (gen/phases (gen/sleep 2))))
+                (:final-generator nemesis))
+        traffic-gen (if snapshot?
+                      (gen/on-threads #(and (integer? %) (not= snapshot-worker %)) workload-gen)
+                      (gen/clients workload-gen))
+        generator (gen/any traffic-gen
+                           (gen/nemesis db-gen)
+                           (when snapshot?
+                             (gen/time-limit (:time-limit opts)
+                                             (orioledb-nemesis/snapshot-generator snapshot-worker))))
+        checks (checker/compose
+                {:page-stats (page-stats/plot-checker)
+                 :lose-unfsynced-writes (orioledb-checker/lose-unfsynced-writes-checker)
+                 :stats (checker/stats)
+                 :exceptions (checker/unhandled-exceptions)
+                 :perf (checker/perf {:nemeses (:perf nemesis)})
+                 :workload (:checker workload)})]
     (merge tests/noop-test opts
            {:engine engine
             :name (str (name engine) "-" (name (:workload opts)) "-" (name (:isolation opts)))
@@ -112,28 +128,16 @@
             :data-host (required-env "LAB_DATA_HOST")
             :os os/noop
             :db database
-            :client (:client workload)
+            :concurrency (if snapshot? (inc snapshot-worker) (:concurrency opts))
+            :client (cond-> (:client workload) snapshot? orioledb-nemesis/snapshot-client)
             :nemesis (if (page-stats/enabled? (assoc opts :engine engine))
                        (page-stats/wrap-nemesis (:nemesis nemesis))
                        (:nemesis nemesis))
-            :checker (checker/compose
-                      {:page-stats (page-stats/plot-checker)
-                       :lose-unfsynced-writes (orioledb-checker/lose-unfsynced-writes-checker)
-                       :stats (checker/stats)
-                       :exceptions (checker/unhandled-exceptions)
-                       :perf (checker/perf {:nemeses (:perf nemesis)})
-                       :workload (:checker workload)})
-            :generator
-            ;; Keep one stateful workload generator across faults and recovery;
-            ;; restarting it would reuse append values and invalidate Elle's history.
-            (->> (:generator workload)
-                 (gen/stagger (/ (:rate opts)))
-                 (gen/nemesis
-                  (gen/phases
-                   (gen/time-limit (:time-limit opts) (:generator nemesis))
-                   (:final-generator nemesis)))
-                 (gen/time-limit (+ (:time-limit opts)
-                                    (if (seq (:nemesis opts)) 10 0))))})))
+            :checker (cond-> checks snapshot? orioledb-nemesis/snapshot-checker)
+            ;; Keep the same workload generator across the fault and recovery windows.
+            :generator (gen/time-limit (+ (:time-limit opts)
+                                          (if (seq (:nemesis opts)) 10 0))
+                                       generator)})))
 
 (def cli-opts
   (cli/merge-opt-specs
