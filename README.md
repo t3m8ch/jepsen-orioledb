@@ -565,18 +565,21 @@ and no workload calls it automatically. The function owner can run it; `PUBLIC`
 has no execute privilege.
 
 ```sql
-SELECT * FROM orioledb_force_undo_eviction('row', 65536);
-SELECT * FROM orioledb_force_undo_eviction('page', 65536);
+SELECT * FROM orioledb_force_undo_eviction('row');
+SELECT * FROM orioledb_force_undo_eviction('page');
 ```
 
-Each call tries to free up to `max_bytes` (1 byte to 16 MiB) from the selected
-ring without crossing an active reservation. It rounds the target down to an
-8-byte boundary on this build and reports no progress if the target cannot
-advance. `freed_bytes` counts the advance
-of the ring's drain frontier, including undo that is no longer needed.
-`transferred_bytes` counts only retained undo copied to `o_buffers`. Neither
-count measures bytes on durable storage. The action does not request a
-checkpoint or fsync.
+Each call makes one opportunistic attempt to run the normal undo eviction path
+for the selected ring, without waiting for ring pressure. The wrapper seeds a
+small aligned target; the normal path grows it toward 5% of the ring (at most
+16 MiB for that growth), subject to the reservation limit. The wrapper rounds
+that limit down to preserve alignment. The normal discard path can advance
+farther without copying if the undo is no longer needed.
+
+`freed_bytes` counts the advance of the ring's drain frontier, including undo
+that is no longer needed. `transferred_bytes` counts only retained undo copied
+to `o_buffers`. Neither count measures bytes on durable storage. The action
+does not request a checkpoint or fsync.
 
 | Status | Meaning |
 | --- | --- |

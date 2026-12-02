@@ -73,7 +73,7 @@ if [[ $LAB_FORCE_UNDO_EVICTION == 1 ]]; then
     psql -X -v ON_ERROR_STOP=1 -f /work/smoke/force-undo-eviction.sql
 else
   [[ $("$prefix/bin/psql" -h /work -d postgres -Atc \
-    "SELECT to_regprocedure('orioledb_force_undo_eviction(text,bigint)') IS NULL") == t ]]
+    "SELECT to_regprocedure('orioledb_force_undo_eviction(text)') IS NULL") == t ]]
 fi
 
 "$prefix/bin/pg_ctl" -D "$pgdata" -m fast -w stop
