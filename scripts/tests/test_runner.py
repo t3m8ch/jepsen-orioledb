@@ -80,6 +80,17 @@ class TestRunnerTests(unittest.TestCase):
                 self.assertEqual(run.call_args_list[0].args[0], build)
                 self.assertEqual(execute.call_args.args[1], ["lein", "run", "test", *args])
 
+    def test_undo_eviction_selects_the_undo_build(self):
+        runner = load_runner()
+        for args, flags in [(["--force-eviction", "undo"], ["--force-undo-eviction"]),
+                            (["--force-eviction=main,undo", "--trace-evictions"],
+                             ["--force-undo-eviction"]),
+                            (["--force-eviction", "main"], []),
+                            (["--engine=postgres", "--force-eviction=undo"], []),
+                            (["--", "--force-eviction=undo"], [])]:
+            with self.subTest(args=args):
+                self.assertEqual(runner.build_flags(args), flags)
+
     def test_failed_build_does_not_start_jepsen(self):
         runner = load_runner()
         with patch.object(runner.subprocess, "run", side_effect=
