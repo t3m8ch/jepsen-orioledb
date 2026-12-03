@@ -556,13 +556,42 @@ segments. The figures show bars and a zero baseline only for whole seconds cover
 every node's log and sample window. Incomplete seconds are left blank. The JSONL keeps every parsed event, including duplicates and
 events outside that window.
 
+### Schedule forced eviction during a Jepsen run
+
+```bash
+mise run test:run -- --time-limit 95 --nemesis kill --nemesis-interval 30 \
+  --force-eviction main,undo
+```
+
+Omit `--force-eviction` to keep the existing run behavior. Use `main` for
+relation-level eviction of public OrioleDB workload tables, `undo` for one
+native eviction attempt on each of the row and page rings, or `main,undo` for
+both. The runner selects the lab build with `--force-undo-eviction` when
+`undo` is selected. None of these actions requests a checkpoint or requires
+LazyFS or `--lose-unfsynced-writes`.
+
+In a kill-only run with forced eviction, `--nemesis-interval` sets fixed kill
+slots measured from run start, with a restart after each kill. Separate SQL
+workers attempt eviction just before, just after, and farther before successive
+slots. PostgreSQL restart and JDBC latency determine the actual overlap. If
+other faults or no faults are selected, the existing nemesis schedule is
+unchanged and eviction runs on its own interval. In either case, a busy SQL
+worker cannot delay the nemesis or the other eviction workers.
+
+Look for `:force-eviction` in `history.edn`. Each invocation names its target.
+Completions report the relations visited or the undo status and byte counts.
+A `:no-result` completion includes the SQL state and error; it does not tell
+you whether the interrupted SQL did any eviction before losing its connection.
+These control operations stay in the history but are excluded from workload
+statistics and consistency checking.
+
 ### Force undo eviction from SQL
 
 Build with `mise run build -- --force-undo-eviction` and create the OrioleDB
 extension in a fresh lab cluster using that build. This flag includes the trace
 patches. Neither the default build nor a trace-only build exposes this action,
-and no workload calls it automatically. The function owner can run it; `PUBLIC`
-has no execute privilege.
+and workloads do not call it unless forced undo eviction is selected. The
+function owner can run it; `PUBLIC` has no execute privilege.
 
 ```sql
 SELECT * FROM orioledb_force_undo_eviction('row');

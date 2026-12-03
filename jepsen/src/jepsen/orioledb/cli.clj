@@ -14,6 +14,7 @@
             [jepsen.sql :as sql]
             [jepsen.tests :as tests]
             [jepsen.orioledb.checker :as orioledb-checker]
+            [jepsen.orioledb.forced-eviction :as eviction]
             [jepsen.orioledb.nemesis :as orioledb-nemesis]
             [jepsen.orioledb.page-stats :as page-stats]
             [jepsen.orioledb.snapshot :as snapshot]
@@ -32,12 +33,18 @@
             (str/split-lines (slurp (io/file artifact "SHA256SUMS"))))
       (throw (ex-info "Artifact archive is missing from SHA256SUMS" {}))))
 
-(defn trace-patches-sha256 []
+(defn- patches-sha256 [filenames]
   (let [digest (MessageDigest/getInstance "SHA-256")]
-    (doseq [filename ["orioledb-eviction-trace.patch" "orioledb-undo-buffer-stats.patch"]]
+    (doseq [filename filenames]
       (with-open [patch (io/input-stream (io/resource filename))]
         (.update digest (.readAllBytes patch))))
     (.formatHex (HexFormat/of) (.digest digest))))
+
+(defn trace-patches-sha256 []
+  (patches-sha256 ["orioledb-eviction-trace.patch" "orioledb-undo-buffer-stats.patch"]))
+
+(defn force-undo-patch-sha256 []
+  (patches-sha256 ["orioledb-force-undo-eviction.patch"]))
 
 (defn read-archive-build-info [artifact]
   (let [{:keys [exit out err]}
@@ -48,18 +55,24 @@
       (throw (ex-info "Cannot read build-info.json inside artifact" {:artifact artifact :error err})))
     (json/parse-string out true)))
 
-(defn verify-run-artifact! [{:keys [trace-evictions engine]}]
-  (when (and trace-evictions (not= :postgres engine))
-    (let [artifact (required-env "LAB_ARTIFACT")
-          expected (trace-patches-sha256)
-          facts (io/file artifact "build-info.json")
-          actual (when (.isFile facts)
-                   (:eviction_trace_patch_sha256 (json/parse-string (slurp facts) true)))
-          embedded (when (= expected actual)
-                     (:eviction_trace_patch_sha256 (read-archive-build-info artifact)))]
-      (when-not (= expected actual embedded)
-        (throw (ex-info "OrioleDB eviction tracing requires an artifact with the current trace patches; rebuild with --trace-evictions"
-                        {:expected expected :actual actual :embedded embedded :artifact artifact}))))))
+(defn- verify-patch! [artifact metadata-key expected feature build-flag]
+  (let [facts (io/file artifact "build-info.json")
+        actual (when (.isFile facts)
+                 (metadata-key (json/parse-string (slurp facts) true)))
+        embedded (when (= expected actual)
+                   (metadata-key (read-archive-build-info artifact)))]
+    (when-not (= expected actual embedded)
+      (throw (ex-info (str feature " requires an artifact with the current patches; rebuild with " build-flag)
+                      {:expected expected :actual actual :embedded embedded :artifact artifact})))))
+
+(defn verify-run-artifact! [{:keys [trace-evictions force-eviction engine]}]
+  (when-not (= :postgres engine)
+    (when trace-evictions
+      (verify-patch! (required-env "LAB_ARTIFACT") :eviction_trace_patch_sha256
+                     (trace-patches-sha256) "OrioleDB eviction tracing" "--trace-evictions"))
+    (when (some #{:undo} force-eviction)
+      (verify-patch! (required-env "LAB_ARTIFACT") :force_undo_eviction_patch_sha256
+                     (force-undo-patch-sha256) "Forced undo eviction" "--force-undo-eviction"))))
 
 (defn open [test _node]
   (pg-client/open test (:data-host test)))
@@ -77,16 +90,27 @@
       (:lose-unfsynced-writes opts)
       (update :nemesis orioledb-nemesis/wrap-cache-loss-kill database))))
 
-(defn- fault-generator [time-limit fault-pkg hold-snapshot?]
+(defn- fixed-kills? [{:keys [force-eviction nemesis]}]
+  (and (seq force-eviction) (= #{:kill} (set nemesis))))
+
+(defn- fault-generator [{:keys [time-limit hold-snapshot] :as opts} fault-pkg]
   (when fault-pkg
-    (let [faults (:generator fault-pkg)
+    (let [fixed? (fixed-kills? opts)
+          faults (if fixed? (eviction/kill-generator opts) (:generator fault-pkg))
           ;; Give the first snapshot attempt a head start without waiting for JDBC.
-          faults (if hold-snapshot?
+          faults (if (and hold-snapshot (not fixed?))
                    (gen/phases (gen/sleep 2) faults)
                    faults)]
       (gen/nemesis
-       (gen/phases (gen/time-limit time-limit faults)
-                   (:final-generator fault-pkg))))))
+       (gen/phases (if fixed? faults (gen/time-limit time-limit faults))
+                   (if fixed?
+                     ;; Retry recovery at the end of the fault window if the
+                     ;; immediate restart after the last kill was unsuccessful.
+                     (gen/once
+                      (fn [_ ctx]
+                        {:type :info :f :start :value :all
+                         :time (max (:time ctx) (gen/secs->nanos time-limit))}))
+                     (:final-generator fault-pkg)))))))
 
 (defn- test-checker [workload fault-pkg]
   (checker/compose
@@ -97,32 +121,41 @@
     :perf (checker/perf {:nemeses (:perf fault-pkg)})
     :workload (:checker workload)}))
 
-(defn- with-snapshot-worker
-  [{:keys [concurrency generator] :as traffic} fault-gen time-limit]
-  ;; Jepsen 0.3.15 has one nemesis worker. Put snapshot I/O on an extra
-  ;; client worker so it cannot block kill/start or replace a workload worker.
-  (let [worker (or concurrency 1)
-        workload-threads #(and (integer? %) (not= worker %))]
-    (-> traffic
-        (assoc :concurrency (inc worker)
-               :generator (gen/any
-                           (gen/on-threads workload-threads generator)
-                           fault-gen
-                           (gen/time-limit time-limit
-                                           (snapshot/snapshot-generator worker))))
-        (update :client snapshot/snapshot-client)
-        (update :checker snapshot/snapshot-checker))))
+(defn- with-control-workers
+  [{:keys [concurrency generator] :as traffic} fault-gen
+   {:keys [time-limit hold-snapshot force-eviction] :as opts}]
+  ;; Jepsen has one nemesis worker. Keep SQL on separate client workers so
+  ;; neither a blocked eviction nor a snapshot check consumes workload capacity
+  ;; or delays kill/start. Give each action its own worker so a failed call
+  ;; cannot hide the outcomes of the other selected actions.
+  (let [workload-count (or concurrency 1)
+        snapshot-worker (when hold-snapshot workload-count)
+        first-eviction-worker (+ workload-count (if hold-snapshot 1 0))
+        actions (when (seq force-eviction) (eviction/actions force-eviction))
+        snapshot-gen (when hold-snapshot
+                       (gen/time-limit time-limit (snapshot/snapshot-generator snapshot-worker)))
+        eviction-gens (map-indexed #(eviction/generator (+ first-eviction-worker %1) %2 opts)
+                                   actions)]
+    (cond-> (assoc traffic
+                   :concurrency (+ first-eviction-worker (count actions))
+                   :generator (apply gen/any
+                                     (gen/on-threads #(and (integer? %) (< % workload-count)) generator)
+                                     fault-gen snapshot-gen eviction-gens))
+      hold-snapshot (update :client snapshot/snapshot-client)
+      hold-snapshot (update :checker snapshot/snapshot-checker)
+      (seq actions) (update :client eviction/wrap-client)
+      (seq actions) (update :checker eviction/wrap-checker))))
 
-(defn- test-execution [{:keys [concurrency hold-snapshot nemesis rate time-limit] :as opts}
+(defn- test-execution [{:keys [concurrency hold-snapshot force-eviction nemesis rate time-limit] :as opts}
                        workload fault-pkg]
-  (let [fault-gen (fault-generator time-limit fault-pkg hold-snapshot)
+  (let [fault-gen (fault-generator opts fault-pkg)
         fault-pkg (or fault-pkg (nc/compose-packages []))
         traffic {:concurrency concurrency
                  :client (:client workload)
                  :checker (test-checker workload fault-pkg)
                  :generator (gen/stagger (/ rate) (:generator workload))}
-        traffic (if hold-snapshot
-                  (with-snapshot-worker traffic fault-gen time-limit)
+        traffic (if (or hold-snapshot (seq force-eviction))
+                  (with-control-workers traffic fault-gen opts)
                   (update traffic :generator #(gen/any (gen/clients %) fault-gen)))
         recovery-time (if (seq nemesis) 10 0)]
     (-> traffic
@@ -184,6 +217,9 @@
     [nil "--postgres-sslmode MODE" "JDBC SSL mode" :default "disable"]
     [nil "--lazyfs" "Run PostgreSQL on LazyFS"]
     [nil "--lose-unfsynced-writes" "Drop the LazyFS cache after killing PostgreSQL; requires --lazyfs and --nemesis kill"]
+    [nil "--force-eviction TARGETS" "Comma-separated OrioleDB eviction targets: main, undo; independent of LazyFS"
+     :parse-fn #(into #{} (map keyword) (str/split % #"," -1))
+     :validate [#{#{:main} #{:undo} #{:main :undo}} "Choose main, undo, or main,undo"]]
     [nil "--trace-evictions" "Trace OrioleDB evictions and non-evicting writeback (DEBUG1); defaults to 1s occupancy sampling; ignored with --engine postgres"]
     [nil "--page-stats-interval SECONDS" "Collect and plot OrioleDB pool occupancy (disabled if omitted; ignored with --engine postgres)"
      :parse-fn #(Double/parseDouble %)
@@ -200,8 +236,11 @@
      :validate [pos? "Must be positive"]]]))
 
 (defn opt-fn [parsed]
-  (let [{:keys [lose-unfsynced-writes lazyfs nemesis]} (:options parsed)]
+  (let [{:keys [lose-unfsynced-writes lazyfs nemesis force-eviction engine]} (:options parsed)]
     (cond-> (sql/opt-fn parsed)
+      (and (seq force-eviction) (= :postgres engine))
+      (update :errors (fnil conj []) "--force-eviction requires --engine orioledb")
+
       (and lose-unfsynced-writes (not (and lazyfs (some #{:kill} nemesis))))
       (update :errors (fnil conj []) "--lose-unfsynced-writes requires --lazyfs and --nemesis kill"))))
 
