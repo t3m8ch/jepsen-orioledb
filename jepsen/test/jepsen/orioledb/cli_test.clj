@@ -6,6 +6,8 @@
             [clojure.tools.cli :as tools-cli]
             [jepsen.cli :as jc]
             [jepsen.db :as db]
+            [jepsen.generator :as gen]
+            [jepsen.generator.context :as ctx]
             [jepsen.orioledb.cli :as cli]
             [jepsen.orioledb.db :as orioledb-db]
             [jepsen.postgres.client :as pg])
@@ -112,6 +114,33 @@
    :concurrency 1 :key-count 10 :key-dist :uniform
    :max-txn-length 4 :max-writes-per-key 256})
 
+(deftest hold-snapshot-is-a-standalone-flag
+  (is (not (get-in (tools-cli/parse-opts [] cli/cli-opts) [:options :hold-snapshot])))
+  (doseq [[args faults] [[[] []] [["--nemesis" "kill,pause"] [:kill :pause]]]]
+    (let [{:keys [options errors]} (tools-cli/parse-opts (into ["--hold-snapshot"] args)
+                                                         cli/cli-opts)]
+      (is (empty? errors))
+      (is (true? (:hold-snapshot options)))
+      (is (= (set faults) (set (:nemesis options))))))
+  (doseq [old-value ["hold-snapshot" "kill,hold-snapshot"]]
+    (is (seq (:errors (tools-cli/parse-opts ["--nemesis" old-value] cli/cli-opts))))))
+
+(deftest snapshot-worker-does-not-block-faults-or-consume-workload-concurrency
+  (with-redefs [cli/required-env environment
+                cli/artifact-checksum (constantly "checksum")]
+    (let [test (cli/orioledb-test (assoc trace-opts :nemesis [:kill] :hold-snapshot true
+                                         :time-limit 30 :concurrency 1))
+          ctx (gen/context test)
+          ;; Both JDBC workers are busy; the nemesis can still issue a kill.
+          ctx (-> ctx (ctx/busy-thread 0 1) (ctx/busy-thread 0 0))
+          [sleep g] (gen/op (:generator test) test ctx)
+          ctx (ctx/free-thread ctx 2000000000 :nemesis)
+          [kill _] (gen/op g test ctx)]
+      (is (= 2 (:concurrency test)))
+      (is (= :sleep (:type sleep)))
+      (is (= :nemesis (:process kill)))
+      (is (= :kill (:f kill))))))
+
 (deftest tracing-defaults-sampling-and-preserves-explicit-interval
   (with-redefs [cli/required-env environment
                 cli/artifact-checksum (constantly "checksum")]
@@ -161,3 +190,53 @@
                          [["--lose-unfsynced-writes" "--lazyfs" "--nemesis" "kill,pause"] true]]]
     (let [parsed (cli/opt-fn (tools-cli/parse-opts args cli/cli-opts))]
       (is (= valid? (empty? (:errors parsed))) (pr-str args)))))
+
+(deftest force-eviction-selects-targets-without-cache-loss
+  (is (nil? (get-in (tools-cli/parse-opts [] cli/cli-opts) [:options :force-eviction])))
+  (doseq [[value targets] [["main" #{:main}] ["undo" #{:undo}]
+                           ["main,undo" #{:main :undo}]]]
+    (let [{:keys [options errors]}
+          (cli/opt-fn (tools-cli/parse-opts ["--force-eviction" value "--nemesis" "kill"]
+                                            cli/cli-opts))]
+      (is (empty? errors))
+      (is (= targets (:force-eviction options)))
+      (is (not (:lose-unfsynced-writes options)))))
+  (doseq [args [["--force-eviction" ""] ["--force-eviction" "main,"]
+                ["--force-eviction" "main,system"]
+                ["--force-eviction" "main" "--engine" "postgres"]]]
+    (is (seq (:errors (cli/opt-fn (tools-cli/parse-opts args cli/cli-opts)))))))
+
+(deftest fixed-kill-slot-is-independent-of-busy-eviction-workers
+  (with-redefs [cli/required-env environment
+                cli/artifact-checksum (constantly "checksum")]
+    (let [test (cli/orioledb-test (assoc trace-opts :nemesis [:kill]
+                                         :force-eviction #{:main :undo}
+                                         :hold-snapshot true
+                                         :nemesis-interval 30 :time-limit 95))
+          context (reduce #(ctx/busy-thread %1 0 %2) (gen/context test) (range 5))
+          [kill g] (gen/op (:generator test) test context)
+          [start g] (gen/op g test (assoc context :time (gen/secs->nanos 31)))
+          [next-kill _] (gen/op g test (assoc context :time (gen/secs->nanos 32)))]
+      (is (= 5 (:concurrency test)))
+      (is (= [:nemesis :kill (gen/secs->nanos 30)] ((juxt :process :f :time) kill)))
+      (is (= [:nemesis :start (gen/secs->nanos 31)] ((juxt :process :f :time) start)))
+      (is (= [:nemesis :kill (gen/secs->nanos 60)] ((juxt :process :f :time) next-kill))))))
+
+(deftest undo-only-requires-the-undo-artifact
+  (let [dir (.toFile (Files/createTempDirectory "undo-artifact" (make-array java.nio.file.attribute.FileAttribute 0)))
+        facts (io/file dir "build-info.json")
+        undo-opts {:force-eviction #{:undo}}
+        sha (cli/force-undo-patch-sha256)
+        metadata {:force_undo_eviction_patch_sha256 sha}]
+    (try
+      (with-redefs [cli/required-env (constantly (str dir))]
+        (is (nil? (cli/verify-run-artifact! {:force-eviction #{:main}})))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"--force-undo-eviction"
+                              (cli/verify-run-artifact! undo-opts)))
+        (spit facts (json/generate-string metadata))
+        (with-redefs [cli/read-archive-build-info (constantly {})]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"--force-undo-eviction"
+                                (cli/verify-run-artifact! undo-opts))))
+        (with-redefs [cli/read-archive-build-info (constantly metadata)]
+          (is (nil? (cli/verify-run-artifact! undo-opts)))))
+      (finally (doseq [file (reverse (file-seq dir))] (io/delete-file file))))))

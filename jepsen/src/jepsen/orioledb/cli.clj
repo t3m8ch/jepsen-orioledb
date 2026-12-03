@@ -14,8 +14,10 @@
             [jepsen.sql :as sql]
             [jepsen.tests :as tests]
             [jepsen.orioledb.checker :as orioledb-checker]
+            [jepsen.orioledb.forced-eviction :as eviction]
             [jepsen.orioledb.nemesis :as orioledb-nemesis]
             [jepsen.orioledb.page-stats :as page-stats]
+            [jepsen.orioledb.snapshot :as snapshot]
             [jepsen.orioledb.db :as db])
   (:import (java.security MessageDigest)
            (java.util HexFormat)))
@@ -31,12 +33,18 @@
             (str/split-lines (slurp (io/file artifact "SHA256SUMS"))))
       (throw (ex-info "Artifact archive is missing from SHA256SUMS" {}))))
 
-(defn trace-patches-sha256 []
+(defn- patches-sha256 [filenames]
   (let [digest (MessageDigest/getInstance "SHA-256")]
-    (doseq [filename ["orioledb-eviction-trace.patch" "orioledb-undo-buffer-stats.patch"]]
+    (doseq [filename filenames]
       (with-open [patch (io/input-stream (io/resource filename))]
         (.update digest (.readAllBytes patch))))
     (.formatHex (HexFormat/of) (.digest digest))))
+
+(defn trace-patches-sha256 []
+  (patches-sha256 ["orioledb-eviction-trace.patch" "orioledb-undo-buffer-stats.patch"]))
+
+(defn force-undo-patch-sha256 []
+  (patches-sha256 ["orioledb-force-undo-eviction.patch"]))
 
 (defn read-archive-build-info [artifact]
   (let [{:keys [exit out err]}
@@ -47,61 +55,131 @@
       (throw (ex-info "Cannot read build-info.json inside artifact" {:artifact artifact :error err})))
     (json/parse-string out true)))
 
-(defn verify-run-artifact! [{:keys [trace-evictions engine]}]
-  (when (and trace-evictions (not= :postgres engine))
-    (let [artifact (required-env "LAB_ARTIFACT")
-          expected (trace-patches-sha256)
-          facts (io/file artifact "build-info.json")
-          actual (when (.isFile facts)
-                   (:eviction_trace_patch_sha256 (json/parse-string (slurp facts) true)))
-          embedded (when (= expected actual)
-                     (:eviction_trace_patch_sha256 (read-archive-build-info artifact)))]
-      (when-not (= expected actual embedded)
-        (throw (ex-info "OrioleDB eviction tracing requires an artifact with the current trace patches; rebuild with --trace-evictions"
-                        {:expected expected :actual actual :embedded embedded :artifact artifact}))))))
+(defn- verify-patch! [artifact metadata-key expected feature build-flag]
+  (let [facts (io/file artifact "build-info.json")
+        actual (when (.isFile facts)
+                 (metadata-key (json/parse-string (slurp facts) true)))
+        embedded (when (= expected actual)
+                   (metadata-key (read-archive-build-info artifact)))]
+    (when-not (= expected actual embedded)
+      (throw (ex-info (str feature " requires an artifact with the current patches; rebuild with " build-flag)
+                      {:expected expected :actual actual :embedded embedded :artifact artifact})))))
+
+(defn verify-run-artifact! [{:keys [trace-evictions force-eviction engine]}]
+  (when-not (= :postgres engine)
+    (when trace-evictions
+      (verify-patch! (required-env "LAB_ARTIFACT") :eviction_trace_patch_sha256
+                     (trace-patches-sha256) "OrioleDB eviction tracing" "--trace-evictions"))
+    (when (some #{:undo} force-eviction)
+      (verify-patch! (required-env "LAB_ARTIFACT") :force_undo_eviction_patch_sha256
+                     (force-undo-patch-sha256) "Forced undo eviction" "--force-undo-eviction"))))
 
 (defn open [test _node]
   (pg-client/open test (:data-host test)))
 
 (def workloads-builders (sql/workloads {:open open :error-fn pg-client/error-fn}))
 
+(defn- fault-package [opts database]
+  (when-let [faults (not-empty (set (:nemesis opts)))]
+    (cond->
+     (nc/db-package {:db database
+                     :faults faults
+                     :pause {:targets [:all]}
+                     :kill {:targets [:all]}
+                     :interval (:nemesis-interval opts)})
+      (:lose-unfsynced-writes opts)
+      (update :nemesis orioledb-nemesis/wrap-cache-loss-kill database))))
+
+(defn- fixed-kills? [{:keys [force-eviction nemesis]}]
+  (and (seq force-eviction) (= #{:kill} (set nemesis))))
+
+(defn- fault-generator [{:keys [time-limit hold-snapshot] :as opts} fault-pkg]
+  (when fault-pkg
+    (let [fixed? (fixed-kills? opts)
+          faults (if fixed? (eviction/kill-generator opts) (:generator fault-pkg))
+          ;; Give the first snapshot attempt a head start without waiting for JDBC.
+          faults (if (and hold-snapshot (not fixed?))
+                   (gen/phases (gen/sleep 2) faults)
+                   faults)]
+      (gen/nemesis
+       (gen/phases (if fixed? faults (gen/time-limit time-limit faults))
+                   (if fixed?
+                     ;; Retry recovery at the end of the fault window if the
+                     ;; immediate restart after the last kill was unsuccessful.
+                     (gen/once
+                      (fn [_ ctx]
+                        {:type :info :f :start :value :all
+                         :time (max (:time ctx) (gen/secs->nanos time-limit))}))
+                     (:final-generator fault-pkg)))))))
+
+(defn- test-checker [workload fault-pkg]
+  (checker/compose
+   {:page-stats (page-stats/plot-checker)
+    :lose-unfsynced-writes (orioledb-checker/lose-unfsynced-writes-checker)
+    :stats (checker/stats)
+    :exceptions (checker/unhandled-exceptions)
+    :perf (checker/perf {:nemeses (:perf fault-pkg)})
+    :workload (:checker workload)}))
+
+(defn- with-control-workers
+  [{:keys [concurrency generator] :as traffic} fault-gen
+   {:keys [time-limit hold-snapshot force-eviction] :as opts}]
+  ;; Jepsen has one nemesis worker. Keep SQL on separate client workers so
+  ;; neither a blocked eviction nor a snapshot check consumes workload capacity
+  ;; or delays kill/start. Give each action its own worker so a failed call
+  ;; cannot hide the outcomes of the other selected actions.
+  (let [workload-count (or concurrency 1)
+        snapshot-worker (when hold-snapshot workload-count)
+        first-eviction-worker (+ workload-count (if hold-snapshot 1 0))
+        actions (when (seq force-eviction) (eviction/actions force-eviction))
+        snapshot-gen (when hold-snapshot
+                       (gen/time-limit time-limit (snapshot/snapshot-generator snapshot-worker)))
+        eviction-gens (map-indexed #(eviction/generator (+ first-eviction-worker %1) %2 opts)
+                                   actions)]
+    (cond-> (assoc traffic
+                   :concurrency (+ first-eviction-worker (count actions))
+                   :generator (apply gen/any
+                                     (gen/on-threads #(and (integer? %) (< % workload-count)) generator)
+                                     fault-gen snapshot-gen eviction-gens))
+      hold-snapshot (update :client snapshot/snapshot-client)
+      hold-snapshot (update :checker snapshot/snapshot-checker)
+      (seq actions) (update :client eviction/wrap-client)
+      (seq actions) (update :checker eviction/wrap-checker))))
+
+(defn- test-execution [{:keys [concurrency hold-snapshot force-eviction nemesis rate time-limit] :as opts}
+                       workload fault-pkg]
+  (let [fault-gen (fault-generator opts fault-pkg)
+        fault-pkg (or fault-pkg (nc/compose-packages []))
+        traffic {:concurrency concurrency
+                 :client (:client workload)
+                 :checker (test-checker workload fault-pkg)
+                 :generator (gen/stagger (/ rate) (:generator workload))}
+        traffic (if (or hold-snapshot (seq force-eviction))
+                  (with-control-workers traffic fault-gen opts)
+                  (update traffic :generator #(gen/any (gen/clients %) fault-gen)))
+        recovery-time (if (seq nemesis) 10 0)]
+    (-> traffic
+        (assoc :nemesis (cond-> (:nemesis fault-pkg)
+                          (page-stats/enabled? opts) page-stats/wrap-nemesis))
+        ;; Keep the same workload generator across the fault and recovery windows.
+        (update :generator #(gen/time-limit (+ time-limit recovery-time) %)))))
+
 (defn orioledb-test [opts]
   (let [engine (or (:engine opts) :orioledb)
         opts (cond-> (assoc opts :engine engine)
                (= :postgres engine) (dissoc :trace-evictions)
-               (and (= :orioledb engine) (:trace-evictions opts) (nil? (:page-stats-interval opts)))
+               (and (= :orioledb engine)
+                    (:trace-evictions opts)
+                    (nil? (:page-stats-interval opts)))
                (assoc :page-stats-interval 1.0))
         artifact (required-env "LAB_ARTIFACT")
         host (required-env "LAB_SSH_HOST")
         database (db/database)
-        workload (let [make-workload (workloads-builders (:workload opts))]
-                   (make-workload opts))
-        faults (set (:nemesis opts))
-        db-faults (disj faults :hold-snapshot)
-        db-pkg (when (seq db-faults)
-                 (let [pkg (nc/db-package
-                            {:db database
-                             :faults db-faults
-                             :pause {:targets [:all]}
-                             :kill {:targets [:all]}
-                             :interval (:nemesis-interval opts)})]
-                   (if (:lose-unfsynced-writes opts)
-                     (update pkg :nemesis orioledb-nemesis/wrap-cache-loss-kill database)
-                     pkg)))
-        snapshot-pkg (when (faults :hold-snapshot)
-                       (orioledb-nemesis/snapshot-package))
-        combined (nc/compose-packages (remove nil? [db-pkg snapshot-pkg]))
-        nemesis (if snapshot-pkg
-                  (assoc combined :generator
-                         (gen/phases
-                          (:generator snapshot-pkg)
-                          (if db-pkg
-                            (:generator db-pkg)
-                            (gen/sleep (:time-limit opts)))))
-                  combined)]
+        make-workload (workloads-builders (:workload opts))
+        workload (make-workload opts)
+        fault-pkg (fault-package opts database)]
     (merge tests/noop-test opts
-           {:engine engine
-            :name (str (name engine) "-" (name (:workload opts)) "-" (name (:isolation opts)))
+           {:name (str (name engine) "-" (name (:workload opts)) "-" (name (:isolation opts)))
             :nodes [host]
             :ssh {:username (required-env "LAB_SSH_USER")
                   :private-key-path (required-env "LAB_SSH_KEY")
@@ -111,29 +189,8 @@
             :artifact-sha256 (artifact-checksum artifact)
             :data-host (required-env "LAB_DATA_HOST")
             :os os/noop
-            :db database
-            :client (:client workload)
-            :nemesis (if (page-stats/enabled? (assoc opts :engine engine))
-                       (page-stats/wrap-nemesis (:nemesis nemesis))
-                       (:nemesis nemesis))
-            :checker (checker/compose
-                      {:page-stats (page-stats/plot-checker)
-                       :lose-unfsynced-writes (orioledb-checker/lose-unfsynced-writes-checker)
-                       :stats (checker/stats)
-                       :exceptions (checker/unhandled-exceptions)
-                       :perf (checker/perf {:nemeses (:perf nemesis)})
-                       :workload (:checker workload)})
-            :generator
-            ;; Keep one stateful workload generator across faults and recovery;
-            ;; restarting it would reuse append values and invalidate Elle's history.
-            (->> (:generator workload)
-                 (gen/stagger (/ (:rate opts)))
-                 (gen/nemesis
-                  (gen/phases
-                   (gen/time-limit (:time-limit opts) (:generator nemesis))
-                   (:final-generator nemesis)))
-                 (gen/time-limit (+ (:time-limit opts)
-                                    (if (seq (:nemesis opts)) 10 0))))})))
+            :db database}
+           (test-execution opts workload fault-pkg))))
 
 (def cli-opts
   (cli/merge-opt-specs
@@ -149,16 +206,20 @@
      :default :append
      :parse-fn keyword
      :validate [workloads-builders (cli/one-of workloads-builders)]]
-    [nil "--nemesis FAULTS" "Comma-separated faults: kill, pause, hold-snapshot; or none"
+    [nil "--nemesis FAULTS" "Comma-separated faults: kill, pause; or none"
      :default []
      :parse-fn pg-cli/parse-nemesis-spec
-     :validate [#(every? #{:kill :pause :hold-snapshot} %)
-                "Supported faults: kill, pause, hold-snapshot"]]
+     :validate [#(every? #{:kill :pause} %)
+                "Supported faults: kill, pause"]]
+    [nil "--hold-snapshot" "Hold a read-only snapshot and reacquire it after connection loss"]
     [nil "--postgres-user USER" "Database user" :default "postgres"]
     [nil "--postgres-port PORT" "Database port" :default 5432 :parse-fn parse-long]
     [nil "--postgres-sslmode MODE" "JDBC SSL mode" :default "disable"]
     [nil "--lazyfs" "Run PostgreSQL on LazyFS"]
     [nil "--lose-unfsynced-writes" "Drop the LazyFS cache after killing PostgreSQL; requires --lazyfs and --nemesis kill"]
+    [nil "--force-eviction TARGETS" "Comma-separated OrioleDB eviction targets: main, undo; independent of LazyFS"
+     :parse-fn #(into #{} (map keyword) (str/split % #"," -1))
+     :validate [#{#{:main} #{:undo} #{:main :undo}} "Choose main, undo, or main,undo"]]
     [nil "--trace-evictions" "Trace OrioleDB evictions and non-evicting writeback (DEBUG1); defaults to 1s occupancy sampling; ignored with --engine postgres"]
     [nil "--page-stats-interval SECONDS" "Collect and plot OrioleDB pool occupancy (disabled if omitted; ignored with --engine postgres)"
      :parse-fn #(Double/parseDouble %)
@@ -175,8 +236,11 @@
      :validate [pos? "Must be positive"]]]))
 
 (defn opt-fn [parsed]
-  (let [{:keys [lose-unfsynced-writes lazyfs nemesis]} (:options parsed)]
+  (let [{:keys [lose-unfsynced-writes lazyfs nemesis force-eviction engine]} (:options parsed)]
     (cond-> (sql/opt-fn parsed)
+      (and (seq force-eviction) (= :postgres engine))
+      (update :errors (fnil conj []) "--force-eviction requires --engine orioledb")
+
       (and lose-unfsynced-writes (not (and lazyfs (some #{:kill} nemesis))))
       (update :errors (fnil conj []) "--lose-unfsynced-writes requires --lazyfs and --nemesis kill"))))
 

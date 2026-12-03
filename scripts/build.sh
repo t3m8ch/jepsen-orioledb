@@ -2,12 +2,14 @@
 set -euo pipefail
 
 trace=0
-if [[ $# == 1 && $1 == --trace-evictions ]]; then
-  trace=1
-elif [[ $# != 0 ]]; then
-  echo 'Usage: scripts/build.sh [--trace-evictions]' >&2
-  exit 2
-fi
+force_undo=0
+for flag in "$@"; do
+  case "$flag" in
+    --trace-evictions) trace=1 ;;
+    --force-undo-eviction) force_undo=1; trace=1 ;;
+    *) echo 'Usage: scripts/build.sh [--trace-evictions] [--force-undo-eviction]' >&2; exit 2 ;;
+  esac
+done
 
 cd "$(dirname "$0")/.."
 mkdir -p .cache/artifacts
@@ -27,6 +29,7 @@ podman build --layers --force-rm --pull=missing --tag localhost/jepsen-orioledb:
   --build-arg LAB_PG_CONFIGURE \
   --build-arg LAB_CFLAGS \
   --build-arg "LAB_TRACE_EVICTIONS=$trace" \
+  --build-arg "LAB_FORCE_UNDO_EVICTION=$force_undo" \
   --output "type=local,dest=$output" build 2>&1 | tee .cache/build.log
 
 # Replace the previous export only after a successful build and verification.

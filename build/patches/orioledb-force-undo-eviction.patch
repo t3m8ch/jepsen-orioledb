@@ -1,0 +1,178 @@
+diff --git a/sql/orioledb--1.6--1.7_dev.sql b/sql/orioledb--1.6--1.7_dev.sql
+index f93c4fc..ca15ed7 100644
+--- a/sql/orioledb--1.6--1.7_dev.sql
++++ b/sql/orioledb--1.6--1.7_dev.sql
+@@ -66,3 +66,10 @@ RETURNS TABLE (
+     written_location numeric)
+ AS 'MODULE_PATHNAME'
+ VOLATILE LANGUAGE C;
++
++CREATE FUNCTION orioledb_force_undo_eviction(undo_type text)
++RETURNS TABLE (status text, freed_bytes bigint, transferred_bytes bigint)
++AS 'MODULE_PATHNAME'
++LANGUAGE C VOLATILE STRICT PARALLEL UNSAFE;
++
++REVOKE EXECUTE ON FUNCTION orioledb_force_undo_eviction(text) FROM PUBLIC;
+diff --git a/src/transam/undo.c b/src/transam/undo.c
+index bc79e51..eabe477 100644
+--- a/src/transam/undo.c
++++ b/src/transam/undo.c
+@@ -66,6 +66,7 @@ static void reset_command_undo_locations(void);
+ PG_FUNCTION_INFO_V1(orioledb_undo_size);
+ PG_FUNCTION_INFO_V1(orioledb_get_undo_meta);
+ PG_FUNCTION_INFO_V1(orioledb_undo_buffer_stats);
++PG_FUNCTION_INFO_V1(orioledb_force_undo_eviction);
+ PG_FUNCTION_INFO_V1(orioledb_get_proc_retain_undo_locations);
+ PG_FUNCTION_INFO_V1(orioledb_slot_retain_undo_location);
+ PG_FUNCTION_INFO_V1(orioledb_insert_sys_xid_undo_location);
+@@ -1914,14 +1915,28 @@ flush_dirty_undo_range(UndoLogType undoType,
+ 	}
+ }
+ 
++typedef struct
++{
++	uint64		freed;
++	uint64		transferred;
++	bool		contended;
++} UndoEvictionResult;
++
++static inline UndoLocation
++undo_evict_min_chunk(Size circularBufferSize)
++{
++	return Min(circularBufferSize / 20, UNDO_EVICT_MAX_CHUNK);
++}
++
+ /*
+  * Evict some part of undo to the disk.
+  */
+-void
+-evict_undo_to_disk(UndoLogType undoType,
++static void
++evict_undo_to_disk_internal(UndoLogType undoType,
+ 				   UndoLocation targetUndoLocation,
+ 				   UndoLocation minProcReservedLocation,
+-				   bool attempt, const char *reason)
++				   bool attempt, const char *reason,
++							UndoEvictionResult *result)
+ {
+ 	UndoLocation retainUndoLocation,
+ 				writtenLocation,
+@@ -1935,7 +1950,11 @@ evict_undo_to_disk(UndoLogType undoType,
+ 	if (attempt)
+ 	{
+ 		if (!LWLockConditionalAcquire(&meta->undoWriteLock, LW_EXCLUSIVE))
++		{
++			if (result)
++				result->contended = true;
+ 			return;
++		}
+ 	}
+ 	else
+ 	{
+@@ -1955,6 +1974,8 @@ evict_undo_to_disk(UndoLogType undoType,
+ 		/* We don't have to really write undo. */
+ 		if (pg_atomic_read_u64(&meta->writeInProgressLocation) < retainUndoLocation)
+ 		{
++			if (result)
++				result->freed = retainUndoLocation - pg_atomic_read_u64(&meta->writtenLocation);
+ 			pg_atomic_write_u64(&meta->writeInProgressLocation, retainUndoLocation);
+ 			pg_atomic_write_u64(&meta->writtenLocation, retainUndoLocation);
+ 		}
+@@ -1979,8 +2000,7 @@ evict_undo_to_disk(UndoLogType undoType,
+ 	writtenLocation = pg_atomic_read_u64(&meta->writtenLocation);
+ 	retainUndoLocation = Max(retainUndoLocation, writtenLocation);
+ 	targetUndoLocation = Max(targetUndoLocation,
+-							 writtenLocation + Min(circularBufferSize / 20,
+-												   UNDO_EVICT_MAX_CHUNK));
++							 writtenLocation + undo_evict_min_chunk(circularBufferSize));
+ 	targetUndoLocation = Min(targetUndoLocation, minProcReservedLocation);
+ 
+ 	Assert(targetUndoLocation >= pg_atomic_read_u64(&meta->writeInProgressLocation));
+@@ -2056,6 +2076,12 @@ evict_undo_to_disk(UndoLogType undoType,
+ 
+ 	LWLockRelease(&meta->undoWriteLock);
+ 
++	if (result)
++	{
++		result->freed = targetUndoLocation - writtenLocation;
++		result->transferred = targetUndoLocation - retainUndoLocation;
++	}
++
+ 	elog(DEBUG1, "orioledb_trace event=undo_ring_evict undo_type=%s reason=%s "
+ 		 "from=" UINT64_FORMAT " to=" UINT64_FORMAT " bytes=" UINT64_FORMAT,
+ 		 get_undo_type_name(undoType), reason,
+@@ -2063,6 +2089,16 @@ evict_undo_to_disk(UndoLogType undoType,
+ 		 targetUndoLocation - retainUndoLocation);
+ }
+ 
++void
++evict_undo_to_disk(UndoLogType undoType,
++				   UndoLocation targetUndoLocation,
++				   UndoLocation minProcReservedLocation,
++				   bool attempt, const char *reason)
++{
++	evict_undo_to_disk_internal(undoType, targetUndoLocation,
++								minProcReservedLocation, attempt, reason, NULL);
++}
++
+ /*
+  * Opportunistic undo eviction from a backend.
+  *
+@@ -4042,6 +4078,57 @@ orioledb_get_undo_meta(PG_FUNCTION_ARGS)
+ 	return (Datum) 0;
+ }
+ 
++Datum
++orioledb_force_undo_eviction(PG_FUNCTION_ARGS)
++{
++	char	   *type = text_to_cstring(PG_GETARG_TEXT_PP(0));
++	UndoLogType undoType;
++	UndoMeta   *meta;
++	UndoLocation writtenLocation,
++				reservedLocation,
++				targetLocation,
++				limit;
++	UndoEvictionResult result = {0};
++	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
++	Datum		values[3];
++	bool		nulls[3] = {false};
++
++	orioledb_check_shmem();
++	if (strcmp(type, "row") == 0)
++		undoType = UndoLogRegular;
++	else if (strcmp(type, "page") == 0)
++		undoType = UndoLogRegularPageLevel;
++	else
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
++				 errmsg("undo type must be row or page")));
++
++	InitMaterializedSRF(fcinfo, 0);
++	meta = get_undo_meta_by_type(undoType);
++	writtenLocation = pg_atomic_read_u64(&meta->writtenLocation);
++	reservedLocation = pg_atomic_read_u64(&meta->minProcReservedLocation);
++	targetLocation = MAXALIGN_DOWN(writtenLocation) + MAXIMUM_ALIGNOF;
++	/*
++	 * The normal path grows a small target to its minimum chunk, then clamps
++	 * it to the supplied reservation limit. Pass an aligned, conservative
++	 * limit so that this expansion cannot split a mutable undo field. The
++	 * native reservation recheck and discard path still apply.
++	 */
++	limit = MAXALIGN_DOWN(Min(reservedLocation,
++							  writtenLocation + undo_evict_min_chunk(o_undo_circular_sizes[undoType])));
++	if (targetLocation <= limit)
++		evict_undo_to_disk_internal(undoType, targetLocation, limit, true,
++									"forced", &result);
++
++	values[0] = CStringGetTextDatum(result.contended ? "contended" :
++								   result.freed == 0 ? "no_eligible_range" :
++								   result.transferred == 0 ? "discarded" : "transferred");
++	values[1] = Int64GetDatum((int64) result.freed);
++	values[2] = Int64GetDatum((int64) result.transferred);
++	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
++	return (Datum) 0;
++}
++
+ /* Preserve the full unsigned range of an undo location in SQL. */
+ static Datum
+ undo_location_to_numeric_datum(UndoLocation location)

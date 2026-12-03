@@ -25,6 +25,7 @@ fi
 
 cd /work/orioledb
 patch_sha256=
+force_undo_patch_sha256=
 if [[ $LAB_TRACE_EVICTIONS == 1 ]]; then
   patches=(/work/patches/orioledb-eviction-trace.patch /work/patches/orioledb-undo-buffer-stats.patch)
   for patch in "${patches[@]}"; do
@@ -33,6 +34,12 @@ if [[ $LAB_TRACE_EVICTIONS == 1 ]]; then
   done
   # Match the ordered patch bytes hashed by the Jepsen launcher.
   patch_sha256=$(cat "${patches[@]}" | sha256sum | cut -d ' ' -f 1)
+fi
+if [[ $LAB_FORCE_UNDO_EVICTION == 1 ]]; then
+  patch=/work/patches/orioledb-force-undo-eviction.patch
+  git apply --check "$patch"
+  git apply "$patch"
+  force_undo_patch_sha256=$(sha256sum "$patch" | cut -d ' ' -f 1)
 fi
 make -j "$jobs" USE_PGXS=1 IS_DEV=1 PG_CONFIG="$prefix/bin/pg_config"
 make USE_PGXS=1 IS_DEV=1 PG_CONFIG="$prefix/bin/pg_config" install
@@ -61,6 +68,14 @@ INSERT INTO smoke VALUES (1, 'ok');
 SELECT * FROM smoke;
 SQL
 
+if [[ $LAB_FORCE_UNDO_EVICTION == 1 ]]; then
+  PATH="$prefix/bin:$PATH" PGHOST=/work PGDATABASE=postgres \
+    psql -X -v ON_ERROR_STOP=1 -f /work/smoke/force-undo-eviction.sql
+else
+  [[ $("$prefix/bin/psql" -h /work -d postgres -Atc \
+    "SELECT to_regprocedure('orioledb_force_undo_eviction(text)') IS NULL") == t ]]
+fi
+
 "$prefix/bin/pg_ctl" -D "$pgdata" -m fast -w stop
 "$prefix/bin/pg_ctl" -D "$pgdata" -l /out/smoke.log -w start
 [[ $("$prefix/bin/psql" -h /work -d postgres -Atc 'SELECT value FROM smoke WHERE id = 1') == ok ]]
@@ -73,13 +88,15 @@ for name in $LAB_RUNTIME_PACKAGES; do
   packages=$(jq --arg name "$name" --arg version "$version" '. + {($name): $version}' <<<"$packages")
 done
 
-jq -n --arg patch_sha256 "$patch_sha256" --argjson packages "$packages" --arg configure "$("$prefix/bin/pg_config" --configure)" '
+jq -n --arg patch_sha256 "$patch_sha256" --arg force_undo_patch_sha256 "$force_undo_patch_sha256" \
+  --argjson packages "$packages" --arg configure "$("$prefix/bin/pg_config" --configure)" '
   {postgres_sha: env.LAB_POSTGRES_SHA,
    orioledb_sha: env.LAB_ORIOLEDB_SHA, debian_image: env.LAB_DEBIAN_IMAGE,
    debian_version: env.LAB_DEBIAN_VERSION, apt_snapshot: env.LAB_APT_SNAPSHOT,
    pg_configure: env.LAB_PG_CONFIGURE, cflags: env.LAB_CFLAGS,
    architecture: "amd64", runtime_packages: $packages, pg_config: $configure}
    + (if $patch_sha256 == "" then {} else {eviction_trace_patch_sha256: $patch_sha256} end)
+   + (if $force_undo_patch_sha256 == "" then {} else {force_undo_eviction_patch_sha256: $force_undo_patch_sha256} end)
 ' >"$prefix/build-info.json"
 cp "$prefix/build-info.json" /out/build-info.json
 

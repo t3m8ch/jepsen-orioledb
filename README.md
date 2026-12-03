@@ -283,13 +283,22 @@ that page eviction occurred; verify eviction when interpreting the run.
 Arguments after `--` are passed to Jepsen. Upstream SQL workloads are available,
 for example `--workload append`, `rw`, `internal`, `internal-sim`, and `default-value`.
 The isolation level and expected model are set using the standard `--isolation` and
-`--expected-consistency-model` options. Available faults are `none`, `kill`, `pause`,
-and `kill,pause`. After injecting faults, the generator clears them and resumes the workload
+`--expected-consistency-model` options. Available faults are `kill` and `pause`.
+Use a comma-separated list to combine them, or `none` to run without faults. After injecting faults, the generator clears them and resumes the workload
 to verify recovery. The guest needs systemd and cgroup v2 with `cgroup.kill`.
 Jepsen runs PostgreSQL in a transient service without automatic restart and waits
 for `SELECT 1` before reporting it ready. `kill` sends SIGKILL to the test
 PostgreSQL cgroup, including its backends. It does not simulate VM power loss or
 clear the LazyFS cache unless `--lose-unfsynced-writes` is set.
+
+With the `append` workload, `--hold-snapshot` holds a read-only,
+repeatable-read transaction on `txn0`. Combine it with `--nemesis kill` to
+exercise snapshot recovery after a restart. A separate worker checks it at startup,
+after PostgreSQL reports ready, and every two seconds. A check keeps a live
+snapshot in place and retries acquisition if the session was lost. Look for
+`:ensure-snapshot` with `:acquired`, `:retained`, or `:failed` in the history;
+the run reports snapshot coverage as unknown if it never acquired one.
+
 The `--node` / `--nodes` options do not switch nodes: only n1 from Vagrant is used.
 SSH access is taken from `vagrant ssh-config n1`, including the Vagrant-generated
 key. JDBC connects to `192.168.77.11`.
@@ -351,7 +360,8 @@ replaces `.cache/artifacts/current/`. The full build log is stored in `.cache/bu
 `build-info.json` is also included in the installation archive. It contains revisions,
 build parameters, and exact runtime package versions. Traced builds also record
 `eviction_trace_patch_sha256`, the SHA-256 of the eviction-trace and undo-buffer-stats
-patch bytes concatenated in application order.
+patch bytes concatenated in application order. Opt-in forced undo builds also record
+`force_undo_eviction_patch_sha256` for their additional patch.
 
 This provides reproducibility of inputs and experimental conditions. Bit-for-bit identity
 of compilation results and the Jepsen concurrent schedule is not guaranteed.
@@ -545,3 +555,69 @@ pool has separate eviction and writeback counts; each undo bar sums its reason
 segments. The figures show bars and a zero baseline only for whole seconds covered by
 every node's log and sample window. Incomplete seconds are left blank. The JSONL keeps every parsed event, including duplicates and
 events outside that window.
+
+### Schedule forced eviction during a Jepsen run
+
+```bash
+mise run test:run -- --time-limit 95 --nemesis kill --nemesis-interval 30 \
+  --force-eviction main,undo
+```
+
+Omit `--force-eviction` to keep the existing run behavior. Use `main` for
+relation-level eviction of public OrioleDB workload tables, `undo` for one
+native eviction attempt on each of the row and page rings, or `main,undo` for
+both. The runner selects the lab build with `--force-undo-eviction` when
+`undo` is selected. None of these actions requests a checkpoint or requires
+LazyFS or `--lose-unfsynced-writes`.
+
+In a kill-only run with forced eviction, `--nemesis-interval` sets fixed kill
+slots measured from run start, with a restart after each kill. Separate SQL
+workers attempt eviction just before, just after, and farther before successive
+slots. PostgreSQL restart and JDBC latency determine the actual overlap. If
+other faults or no faults are selected, the existing nemesis schedule is
+unchanged and eviction runs on its own interval. In either case, a busy SQL
+worker cannot delay the nemesis or the other eviction workers.
+
+Look for `:force-eviction` in `history.edn`. Each invocation names its target.
+Completions report the relations visited or the undo status and byte counts.
+A `:no-result` completion includes the SQL state and error; it does not tell
+you whether the interrupted SQL did any eviction before losing its connection.
+These control operations stay in the history but are excluded from workload
+statistics and consistency checking.
+
+### Force undo eviction from SQL
+
+Build with `mise run build -- --force-undo-eviction` and create the OrioleDB
+extension in a fresh lab cluster using that build. This flag includes the trace
+patches. Neither the default build nor a trace-only build exposes this action,
+and workloads do not call it unless forced undo eviction is selected. The
+function owner can run it; `PUBLIC` has no execute privilege.
+
+```sql
+SELECT * FROM orioledb_force_undo_eviction('row');
+SELECT * FROM orioledb_force_undo_eviction('page');
+```
+
+Each call makes one opportunistic attempt to run the normal undo eviction path
+for the selected ring, without waiting for ring pressure. The wrapper seeds a
+small aligned target; the normal path grows it toward 5% of the ring (at most
+16 MiB for that growth), subject to the reservation limit. The wrapper rounds
+that limit down to preserve alignment. The normal discard path can advance
+farther without copying if the undo is no longer needed.
+
+`freed_bytes` counts the advance of the ring's drain frontier, including undo
+that is no longer needed. `transferred_bytes` counts only retained undo copied
+to `o_buffers`. Neither count measures bytes on durable storage. The action
+does not request a checkpoint or fsync.
+
+| Status | Meaning |
+| --- | --- |
+| `transferred` | Freed ring space and copied retained undo. |
+| `discarded` | Freed ring space without copying retained undo. |
+| `contended` | The undo write lock was busy; both counts are zero. |
+| `no_eligible_range` | No range could be freed at the current frontier; both counts are zero. |
+
+The opt-in build runs a two-session smoke test: one session holds a snapshot
+and a sequential scan while the other generates and evicts row and page undo.
+It checks that the old snapshot still reads pre-change data and that draining
+again with no new undo reports `no_eligible_range`.

@@ -10,11 +10,12 @@ from pathlib import Path
 TRACE_FLAG = "--trace-evictions"
 
 
-def needs_trace_build(args):
-    """Return whether Jepsen needs an instrumented OrioleDB build."""
+def build_flags(args):
+    """Return the build flags required by the selected Jepsen options."""
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
     parser.add_argument("--engine", default="orioledb")
     parser.add_argument(TRACE_FLAG, action="store_true")
+    parser.add_argument("--force-eviction")
 
     # tools.cli accepts an attached value on a boolean flag and ignores it.
     probe_args = [TRACE_FLAG if arg.startswith(TRACE_FLAG + "=") else arg for arg in args]
@@ -22,8 +23,13 @@ def needs_trace_build(args):
         options, _ = parser.parse_known_args(probe_args)
     except argparse.ArgumentError:
         # Leave CLI errors to Jepsen, which still receives the original arguments.
-        return False
-    return options.engine == "orioledb" and options.trace_evictions
+        return []
+    if options.engine != "orioledb":
+        return []
+    targets = set((options.force_eviction or "").split(","))
+    if "undo" in targets and targets <= {"main", "undo"}:
+        return ["--force-undo-eviction"]
+    return [TRACE_FLAG] if options.trace_evictions else []
 
 
 def main():
@@ -31,9 +37,7 @@ def main():
 
     # Refresh the export for the current inputs, reusing Podman's build cache.
     args = sys.argv[1:]
-    build = ["bash", "scripts/build.sh"]
-    if needs_trace_build(args):
-        build.append(TRACE_FLAG)
+    build = ["bash", "scripts/build.sh", *build_flags(args)]
     subprocess.run(build, cwd=root, check=True)
 
     # Vagrant quotes paths containing spaces; shlex handles those quotes for us.
