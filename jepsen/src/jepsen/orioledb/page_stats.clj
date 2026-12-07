@@ -11,7 +11,7 @@
             [jepsen.control :as c]
             [jepsen.control.util :as cu]
             [jepsen.nemesis :as nemesis]
-            [jepsen.orioledb.evictions :as evictions]
+            [jepsen.orioledb.eviction-trace :as eviction-trace]
             [jepsen.store :as store]
             [jepsen.util :as util]))
 
@@ -203,7 +203,7 @@
   [:set :key (g/lit "at screen 0.53,0.92 center horizontal")])
 
 (defn- plot-legacy-undo! [test buckets xrange]
-  (let [complete (evictions/complete-seconds buckets)]
+  (let [complete (eviction-trace/complete-seconds buckets)]
     (render!
      (concat
       (map g/format
@@ -220,8 +220,8 @@
                                  [:set :bmargin :at :screen (- top 0.17)]
                                  (if (zero? i) (undo-key) [:unset :key])]
                                 (when (= i 2) (elapsed-axis))))
-                   (rate-panel (evictions/undo-counts buckets undo-type) complete))))
-              (range) evictions/undo-types)
+                   (rate-panel (eviction-trace/undo-counts buckets undo-type) complete))))
+              (range) eviction-trace/undo-types)
       ["unset multiplot" "unset output"]))))
 
 (defn- undo-occupancy-panel [undo-type percentages]
@@ -241,7 +241,7 @@
                :data (into [] (keep (fn [[t pct]] (when (and pct (> pct 100)) [t 100]))) percentages)}]}))
 
 (defn- plot-undo-occupancy! [test panels buckets xrange]
-  (let [complete (evictions/complete-seconds buckets)]
+  (let [complete (eviction-trace/complete-seconds buckets)]
     (render!
      (concat
       (map g/format
@@ -263,14 +263,14 @@
                                    [:set :tmargin :at :screen (- top 0.128)]]
                                   (when (zero? i) [(undo-key)])
                                   (when last? (elapsed-axis))))
-            (rate-panel (evictions/undo-counts buckets undo-type) complete))))
-       (range) evictions/undo-types panels)
+            (rate-panel (eviction-trace/undo-counts buckets undo-type) complete))))
+       (range) eviction-trace/undo-types panels)
       ["unset multiplot" "unset output"]))))
 
 (defn plot-undo! [test samples buckets xrange]
-  (let [percentages (mapv #(undo-percentages samples %) evictions/undo-types)]
+  (let [percentages (mapv #(undo-percentages samples %) eviction-trace/undo-types)]
     (if (some (fn [data] (some second data)) percentages)
-      (plot-undo-occupancy! test (mapv undo-occupancy-panel evictions/undo-types percentages) buckets xrange)
+      (plot-undo-occupancy! test (mapv undo-occupancy-panel eviction-trace/undo-types percentages) buckets xrange)
       (plot-legacy-undo! test buckets xrange))))
 
 (defn plot! [test]
@@ -279,8 +279,8 @@
                               (:nodes test))
         samples (mapcat second samples-by-node)
         trace? (trace-enabled? test)
-        buckets (when trace? (evictions/export! test samples-by-node))
-        xrange (when-let [[lo hi] (evictions/sample-range samples)]
+        buckets (when trace? (eviction-trace/export! test samples-by-node))
+        xrange (when-let [[lo hi] (eviction-trace/sample-range samples)]
                  (if (= lo hi) [(- lo 0.5) (+ hi 0.5)] [lo hi]))]
     (when xrange
       (doseq [[pool suffix] pools
@@ -289,8 +289,8 @@
                     filename (str "page-stats-" suffix ".png")]
               :when (some #(Double/isFinite (double (second %))) (mapcat :data data))]
         (if trace?
-          (plot-pool-with-rates! test filename title data (evictions/pool-counts buckets pool)
-                                 (evictions/complete-seconds buckets) xrange)
+          (plot-pool-with-rates! test filename title data (eviction-trace/pool-counts buckets pool)
+                                 (eviction-trace/complete-seconds buckets) xrange)
           (perf/plot! {:preamble (into (output-commands test filename (g/list 1000 500))
                                        [[:set :key :outside :right]
                                         [:set :xlabel "Elapsed time (s)"]

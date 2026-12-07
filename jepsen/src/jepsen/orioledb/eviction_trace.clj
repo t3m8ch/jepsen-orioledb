@@ -1,4 +1,4 @@
-(ns jepsen.orioledb.evictions
+(ns jepsen.orioledb.eviction-trace
   "Parse the opt-in OrioleDB trace and prepare time-aligned event counts."
   (:require [cheshire.core :as json]
             [clojure.java.io :as io]

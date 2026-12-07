@@ -9,7 +9,7 @@
             [jepsen.db :as db]
             [jepsen.nemesis :as nemesis]
             [jepsen.orioledb.db :as odb]
-            [jepsen.orioledb.evictions :as trace]
+            [jepsen.orioledb.eviction-trace :as trace]
             [jepsen.orioledb.page-stats :as ps]
             [jepsen.store :as store]
             [jepsen.util :as util])
