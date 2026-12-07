@@ -559,7 +559,7 @@ events outside that window.
 ### Schedule forced eviction during a Jepsen run
 
 ```bash
-mise run test:run -- --time-limit 95 --nemesis kill --nemesis-interval 30 \
+mise run test:run -- --time-limit 95 --nemesis kill \
   --force-eviction main,undo
 ```
 
@@ -570,13 +570,13 @@ both. The runner selects the lab build with `--force-undo-eviction` when
 `undo` is selected. None of these actions requests a checkpoint or requires
 LazyFS or `--lose-unfsynced-writes`.
 
-In a kill-only run with forced eviction, `--nemesis-interval` sets fixed kill
-slots measured from run start, with a restart after each kill. Separate SQL
-workers attempt eviction just before, just after, and farther before successive
-slots. PostgreSQL restart and JDBC latency determine the actual overlap. If
-other faults or no faults are selected, the existing nemesis schedule is
-unchanged and eviction runs on its own interval. In either case, a busy SQL
-worker cannot delay the nemesis or the other eviction workers.
+Forced eviction leaves the stock Jepsen nemesis schedule unchanged. In a
+kill-only run, Jepsen alternates `kill` and `start` with randomized spacing;
+`--nemesis-interval` is the mean spacing between operations, not a fixed
+kill-to-kill period. Eviction attempts start halfway into the first interval
+(or halfway through the run if it is shorter), then repeat on that interval
+without waiting for a kill or restart. Each selected action runs on its own
+SQL worker, so a busy worker cannot delay the nemesis or other actions.
 
 Look for `:force-eviction` in `history.edn`. Each invocation names its target.
 Completions report the relations visited or the undo status and byte counts.

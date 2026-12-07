@@ -8,11 +8,11 @@
             [next.jdbc :as jdbc])
   (:import (java.sql SQLException)))
 
-(deftest eviction-spans-both-sides-of-the-kill-slot
-  (let [opts {:nemesis [:kill] :nemesis-interval 30 :time-limit 95}
+(deftest eviction-runs-on-its-own-interval
+  (let [opts {:nemesis-interval 30 :time-limit 95}
         context (gen/context {:concurrency 2})]
     (loop [g (eviction/generator 1 :row opts)
-           expected [29.95 60.05 87]]
+           expected [15 45 75]]
       (if-let [t (first expected)]
         (let [[op g] (gen/op g {} context)]
           (is (= [1 :force-eviction {:target :row} (gen/secs->nanos t)]
