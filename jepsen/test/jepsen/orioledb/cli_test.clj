@@ -206,21 +206,20 @@
                 ["--force-eviction" "main" "--engine" "postgres"]]]
     (is (seq (:errors (cli/opt-fn (tools-cli/parse-opts args cli/cli-opts)))))))
 
-(deftest fixed-kill-slot-is-independent-of-busy-eviction-workers
+(deftest stock-kill-schedule-is-independent-of-busy-eviction-workers
   (with-redefs [cli/required-env environment
                 cli/artifact-checksum (constantly "checksum")]
-    (let [test (cli/orioledb-test (assoc trace-opts :nemesis [:kill]
-                                         :force-eviction #{:main :undo}
-                                         :hold-snapshot true
-                                         :nemesis-interval 30 :time-limit 95))
-          context (reduce #(ctx/busy-thread %1 0 %2) (gen/context test) (range 5))
-          [kill g] (gen/op (:generator test) test context)
-          [start g] (gen/op g test (assoc context :time (gen/secs->nanos 31)))
-          [next-kill _] (gen/op g test (assoc context :time (gen/secs->nanos 32)))]
-      (is (= 5 (:concurrency test)))
-      (is (= [:nemesis :kill (gen/secs->nanos 30)] ((juxt :process :f :time) kill)))
-      (is (= [:nemesis :start (gen/secs->nanos 31)] ((juxt :process :f :time) start)))
-      (is (= [:nemesis :kill (gen/secs->nanos 60)] ((juxt :process :f :time) next-kill))))))
+    (doseq [targets [nil #{:main :undo}]]
+      (let [test (cli/orioledb-test (assoc trace-opts :nemesis [:kill]
+                                           :force-eviction targets
+                                           :nemesis-interval 30 :time-limit 95))
+            context (reduce #(ctx/busy-thread %1 0 %2) (gen/context test)
+                            (range (:concurrency test)))
+            [kill g] (gen/op (:generator test) test context)
+            [start _] (gen/op g test context)]
+        (is (= (if targets 4 1) (:concurrency test)))
+        (is (= [:nemesis :kill 0] ((juxt :process :f :time) kill)))
+        (is (= [:nemesis :start] ((juxt :process :f) start)))))))
 
 (deftest undo-only-requires-the-undo-artifact
   (let [dir (.toFile (Files/createTempDirectory "undo-artifact" (make-array java.nio.file.attribute.FileAttribute 0)))

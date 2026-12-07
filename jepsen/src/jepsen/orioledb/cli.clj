@@ -90,27 +90,16 @@
       (:lose-unfsynced-writes opts)
       (update :nemesis orioledb-nemesis/wrap-cache-loss-kill database))))
 
-(defn- fixed-kills? [{:keys [force-eviction nemesis]}]
-  (and (seq force-eviction) (= #{:kill} (set nemesis))))
-
-(defn- fault-generator [{:keys [time-limit hold-snapshot] :as opts} fault-pkg]
+(defn- fault-generator [{:keys [time-limit hold-snapshot]} fault-pkg]
   (when fault-pkg
-    (let [fixed? (fixed-kills? opts)
-          faults (if fixed? (eviction/kill-generator opts) (:generator fault-pkg))
+    (let [faults (:generator fault-pkg)
           ;; Give the first snapshot attempt a head start without waiting for JDBC.
-          faults (if (and hold-snapshot (not fixed?))
+          faults (if hold-snapshot
                    (gen/phases (gen/sleep 2) faults)
                    faults)]
       (gen/nemesis
-       (gen/phases (if fixed? faults (gen/time-limit time-limit faults))
-                   (if fixed?
-                     ;; Retry recovery at the end of the fault window if the
-                     ;; immediate restart after the last kill was unsuccessful.
-                     (gen/once
-                      (fn [_ ctx]
-                        {:type :info :f :start :value :all
-                         :time (max (:time ctx) (gen/secs->nanos time-limit))}))
-                     (:final-generator fault-pkg)))))))
+       (gen/phases (gen/time-limit time-limit faults)
+                   (:final-generator fault-pkg))))))
 
 (defn- test-checker [workload fault-pkg]
   (checker/compose

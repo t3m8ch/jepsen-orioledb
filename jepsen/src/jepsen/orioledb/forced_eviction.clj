@@ -8,24 +8,8 @@
             [next.jdbc.result-set :as rs])
   (:import (java.sql Connection SQLException)))
 
-(defn kill-slots [{:keys [nemesis-interval time-limit]}]
-  (range nemesis-interval time-limit nemesis-interval))
-
-(defn kill-generator [opts]
-  (mapcat (fn [slot]
-            [(gen/once (fn [_ ctx]
-                         {:type :info :f :kill :value :all
-                          :time (max (:time ctx) (gen/secs->nanos slot))}))
-             {:type :info :f :start :value :all}])
-          (kill-slots opts)))
-
-(defn- action-slots [{:keys [nemesis-interval time-limit nemesis] :as opts}]
-  (let [near (min 0.05 (/ nemesis-interval 10))
-        early (min 3 (/ nemesis-interval 4))]
-    (if (= #{:kill} (set nemesis))
-      (->> (map + (kill-slots opts) (cycle [(- near) near (- early)]))
-           (take-while #(< % time-limit)))
-      (range (/ (min nemesis-interval time-limit) 2) time-limit nemesis-interval))))
+(defn- action-slots [{:keys [nemesis-interval time-limit]}]
+  (range (/ (min nemesis-interval time-limit) 2) time-limit nemesis-interval))
 
 (defn actions [targets]
   (cond-> []
