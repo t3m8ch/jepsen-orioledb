@@ -23,6 +23,20 @@
       (is (= :pending (first (gen/op g {} (ctx/busy-thread context 0 1)))))
       (is (nil? (gen/op g {} (assoc context :time (gen/secs->nanos 95))))))))
 
+(deftest eviction-skips-missed-slots
+  (let [context (gen/context {:concurrency 2})
+        g (eviction/generator 1 :row {:nemesis-interval 30 :time-limit 95})]
+    (doseq [[now expected] [[45 45] [50 75] [76 nil]]]
+      (let [[op _] (gen/op g {} (assoc context :time (gen/secs->nanos now)))]
+        (is (= (some-> expected gen/secs->nanos) (:time op)))))))
+
+(deftest short-run-still-schedules-eviction
+  (let [context (gen/context {:concurrency 2})
+        g (eviction/generator 1 :row {:nemesis-interval 30 :time-limit 10})
+        [op g] (gen/op g {} context)]
+    (is (= (gen/secs->nanos 5) (:time op)))
+    (is (nil? (gen/op g {} context)))))
+
 (deftest selected-actions-report-results-and-disconnections
   (let [closed (atom 0)
         conn (reify java.sql.Connection (close [_] (swap! closed inc)))
