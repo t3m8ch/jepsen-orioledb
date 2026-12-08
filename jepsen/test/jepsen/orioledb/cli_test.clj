@@ -221,6 +221,27 @@
         (is (= [:nemesis :kill 0] ((juxt :process :f :time) kill)))
         (is (= [:nemesis :start] ((juxt :process :f) start)))))))
 
+(deftest eviction-follows-upcoming-kills-from-the-stock-nemesis
+  (with-redefs [cli/required-env environment
+                cli/artifact-checksum (constantly "checksum")
+                gen/stagger (fn [_ g] (gen/stagger-nanos #(gen/secs->nanos 5) g))]
+    (let [opts (assoc trace-opts :nemesis [:kill] :nemesis-interval 5 :time-limit 30)
+          sample (fn [targets]
+                   (let [test (cli/orioledb-test (assoc opts :force-eviction targets))
+                         context (ctx/busy-thread (gen/context test) 0 0)]
+                     (loop [g (:generator test) context context ops []]
+                       (let [[op g] (gen/op g test context)]
+                         (if (or (nil? op) (= :pending op) (<= (gen/secs->nanos 11) (:time op)))
+                           ops
+                           (recur g (assoc context :time (:time op)) (conj ops op)))))))
+          stock (sample nil)
+          ops (sample #{:main})
+          eviction (first (filter #(= :force-eviction (:f %)) ops))]
+      (is (= [:kill :start :kill] (mapv :f stock)))
+      (is (= stock (remove #(= :force-eviction (:f %)) ops)))
+      (is (= [:kill :start :force-eviction :kill] (mapv :f ops)))
+      (is (< (gen/secs->nanos 5) (:time eviction) (gen/secs->nanos 10))))))
+
 (deftest undo-only-requires-the-undo-artifact
   (let [dir (.toFile (Files/createTempDirectory "undo-artifact" (make-array java.nio.file.attribute.FileAttribute 0)))
         facts (io/file dir "build-info.json")

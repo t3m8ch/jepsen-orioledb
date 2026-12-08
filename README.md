@@ -573,10 +573,16 @@ LazyFS or `--lose-unfsynced-writes`.
 Forced eviction leaves the stock Jepsen nemesis schedule unchanged. In a
 kill-only run, Jepsen alternates `kill` and `start` with randomized spacing;
 `--nemesis-interval` is the mean spacing between operations, not a fixed
-kill-to-kill period. Eviction attempts start halfway into the first interval
-(or halfway through the run if it is shorter), then repeat on that interval
-without waiting for a kill or restart. Each selected action runs on its own
-SQL worker, so a busy worker cannot delay the nemesis or other actions.
+kill-to-kill period. For an upcoming `kill`, Jepsen aims to invoke each selected
+SQL action 50–1,000 ms before the scheduled kill invocation, with one random
+lead shared across targets. If there is less notice, it attempts eviction as
+soon as possible. An already due kill or a busy SQL worker can cause an attempt
+to be skipped. Each action has a separate worker, and the nemesis never waits
+for SQL. The lead is relative to the scheduled invocation, not actual signal
+delivery.
+
+Without `--nemesis kill`, eviction starts halfway into the first interval
+(or halfway through the run if it is shorter), then repeats at the interval.
 
 Look for `:force-eviction` in `history.edn`. Each invocation names its target.
 Completions report the relations visited or the undo status and byte counts.

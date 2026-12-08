@@ -124,13 +124,16 @@
         actions (when (seq force-eviction) (eviction/actions force-eviction))
         snapshot-gen (when hold-snapshot
                        (gen/time-limit time-limit (snapshot/snapshot-generator snapshot-worker)))
-        eviction-gens (map-indexed #(eviction/generator (+ first-eviction-worker %1) %2 opts)
-                                   actions)]
+        workers (into (sorted-map) (map-indexed (fn [i action] [(+ first-eviction-worker i) action]) actions))
+        before-kills? (and (seq workers) (some #{:kill} (:nemesis opts)))
+        fault-gen (if before-kills? (eviction/before-kills fault-gen workers time-limit) fault-gen)
+        periodic-evictions (when-not before-kills?
+                             (map (fn [[worker action]] (eviction/generator worker action opts)) workers))]
     (cond-> (assoc traffic
                    :concurrency (+ first-eviction-worker (count actions))
                    :generator (apply gen/any
                                      (gen/on-threads #(and (integer? %) (< % workload-count)) generator)
-                                     fault-gen snapshot-gen eviction-gens))
+                                     fault-gen snapshot-gen periodic-evictions))
       hold-snapshot (update :client snapshot/snapshot-client)
       hold-snapshot (update :checker snapshot/snapshot-checker)
       (seq actions) (update :client eviction/wrap-client)

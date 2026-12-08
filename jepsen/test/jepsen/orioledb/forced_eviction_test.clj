@@ -43,6 +43,38 @@
     (is (= (gen/secs->nanos 5) (:time op)))
     (is (nil? (gen/op g {} context)))))
 
+(defn- scheduled-faults []
+  (gen/nemesis [{:type :info :f :kill :value :all :time (gen/secs->nanos 2)}
+                {:type :info :f :start :value :all :time (gen/secs->nanos 3)}
+                {:type :info :f :kill :value :all :time (gen/secs->nanos 5)}]))
+
+(deftest eviction-precedes-the-unmodified-stock-operations
+  (let [context (gen/context {:concurrency 2})
+        g (eviction/before-kills (scheduled-faults) {0 :row 1 :page} 10)
+        [a _] (gen/op g {} context)
+        [a-again next-g] (gen/op g {} context)
+        [b next-g] (gen/op next-g {} (assoc context :time (:time a)))
+        [kill next-g] (gen/op next-g {} (assoc context :time (:time b)))
+        [start next-g] (gen/op next-g {} context)
+        [c _] (gen/op next-g {} context)
+        [stock-kill stock-g] (gen/op (scheduled-faults) {} context)
+        [stock-start _] (gen/op stock-g {} context)]
+    (is (= a a-again))
+    (is (= [:force-eviction :force-eviction :force-eviction] (mapv :f [a b c])))
+    (is (= #{:row :page} (set (map #(get-in % [:value :target]) [a b]))))
+    (is (= (:time a) (:time b)))
+    (is (<= (gen/secs->nanos 0.05) (- (:time kill) (:time a)) (gen/secs->nanos 1)))
+    (is (< (:time start) (:time c) (gen/secs->nanos 5)))
+    (is (= [stock-kill stock-start] [kill start]))))
+
+(deftest immediate-kills-and-busy-workers-do-not-delay-the-nemesis
+  (let [context (gen/context {:concurrency 1})
+        g (eviction/before-kills (scheduled-faults) {0 :row} 10)
+        busy (ctx/busy-thread context 0 0)]
+    (doseq [context [busy (assoc context :time (gen/secs->nanos 2))]]
+      (is (= [:kill (gen/secs->nanos 2)]
+             ((juxt :f :time) (first (gen/op g {} context))))))))
+
 (deftest selected-actions-report-results-and-disconnections
   (let [closed (atom 0)
         conn (reify java.sql.Connection (close [_] (swap! closed inc)))
