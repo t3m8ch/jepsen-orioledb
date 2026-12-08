@@ -8,8 +8,13 @@
             [next.jdbc.result-set :as rs])
   (:import (java.sql Connection SQLException)))
 
+; examples: interval = 30, time-limit = 95 => 15, 45, 75
+;           interval = 30, time-limit = 10 => 5
 (defn- action-slots [{:keys [nemesis-interval time-limit]}]
-  (range (/ (min nemesis-interval time-limit) 2) time-limit nemesis-interval))
+  (range (/ (min nemesis-interval time-limit)
+            2)
+         time-limit
+         nemesis-interval))
 
 (defn actions [targets]
   (cond-> []
@@ -19,21 +24,21 @@
 (defrecord EvictionGenerator [action slots cutoff]
   gen/Generator
   (op [this _ ctx]
-    (when (and (seq slots) (< (:time ctx) cutoff))
-      (let [slots (loop [slots slots]
-                    (if (and (next slots) (<= (second slots) (:time ctx)))
-                      (recur (next slots))
-                      slots))
-            op (gen/fill-in-op {:f :force-eviction :value {:target action}
-                                :time (max (:time ctx) (first slots))} ctx)]
-        (if (= :pending op)
-          [:pending this]
-          [op (assoc this :slots (next slots))]))))
+    (let [now (:time ctx)]
+      (when (< now cutoff)
+        (when-let [remaining-slots (seq (drop-while #(< % now) slots))]
+          (let [op (gen/fill-in-op {:f :force-eviction
+                                    :value {:target action}
+                                    :time (first remaining-slots)} ctx)]
+            (if (= :pending op)
+              [:pending this]
+              [op (assoc this :slots (next remaining-slots))]))))))
   (update [this _ _ _] this))
 
 (defn generator [worker action opts]
   (gen/on-threads #{worker}
-                  (->EvictionGenerator action (map gen/secs->nanos (action-slots opts))
+                  (->EvictionGenerator action
+                                       (map gen/secs->nanos (action-slots opts))
                                        (gen/secs->nanos (:time-limit opts)))))
 
 (def ^:private main-sql
@@ -43,18 +48,25 @@
        "WHERE n.nspname = 'public' AND c.relkind = 'r' AND a.amname = 'orioledb' "
        "ORDER BY c.relname"))
 
+(def ^:private result-opts {:builder-fn rs/as-unqualified-lower-maps})
+
+(defn- evict-main! [conn]
+  (let [relations (mapv :relation (jdbc/execute! conn [main-sql] result-opts))]
+    {:status (if (seq relations) :completed :no-relations)
+     :relations relations}))
+
+(defn- evict-undo! [conn target]
+  (jdbc/execute-one! conn
+                     ["SELECT * FROM orioledb_force_undo_eviction(?)" (name target)]
+                     result-opts))
+
 (defn- evict! [test op]
-  (let [target (get-in op [:value :target])
-        result-opts {:builder-fn rs/as-unqualified-lower-maps}]
+  (let [target (get-in op [:value :target])]
     (try
       (with-open [^Connection conn (pg/open test (:data-host test))]
-        (let [result (if (= :main target)
-                       (let [relations (mapv :relation (jdbc/execute! conn [main-sql] result-opts))]
-                         {:status (if (seq relations) :completed :no-relations)
-                          :relations relations})
-                       (jdbc/execute-one! conn
-                                          ["SELECT * FROM orioledb_force_undo_eviction(?)" (name target)]
-                                          result-opts))]
+        (let [result (case target
+                       :main (evict-main! conn)
+                       (:row :page) (evict-undo! conn target))]
           (assoc op :type :ok :value (assoc result :target target))))
       (catch SQLException e
         ;; A disconnect may mean some eviction already happened. Only the
