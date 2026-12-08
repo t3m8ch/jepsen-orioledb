@@ -17,6 +17,7 @@
             [jepsen.orioledb.forced-eviction :as eviction]
             [jepsen.orioledb.nemesis :as orioledb-nemesis]
             [jepsen.orioledb.page-stats :as page-stats]
+            [jepsen.orioledb.rate :as rate]
             [jepsen.orioledb.snapshot :as snapshot]
             [jepsen.orioledb.db :as db])
   (:import (java.security MessageDigest)
@@ -107,7 +108,7 @@
     :lose-unfsynced-writes (orioledb-checker/lose-unfsynced-writes-checker)
     :stats (checker/stats)
     :exceptions (checker/unhandled-exceptions)
-    :perf (checker/perf {:nemeses (:perf fault-pkg)})
+    :perf (rate/perf-checker (:perf fault-pkg))
     :workload (:checker workload)}))
 
 (defn- with-control-workers
