@@ -8,13 +8,9 @@
             [next.jdbc.result-set :as rs])
   (:import (java.sql Connection SQLException)))
 
-; examples: interval = 30, time-limit = 95 => 15, 45, 75
-;           interval = 30, time-limit = 10 => 5
-(defn- action-slots [{:keys [nemesis-interval time-limit]}]
-  (range (/ (min nemesis-interval time-limit)
-            2)
-         time-limit
-         nemesis-interval))
+(defn- action-slots [{:keys [eviction-interval time-limit]
+                      :or {eviction-interval 30}}]
+  (range eviction-interval time-limit eviction-interval))
 
 (defn actions [targets]
   (cond-> []

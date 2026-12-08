@@ -559,8 +559,8 @@ events outside that window.
 ### Schedule forced eviction during a Jepsen run
 
 ```bash
-mise run test:run -- --time-limit 95 --nemesis kill \
-  --force-eviction main,undo
+mise run test:run -- --time-limit 95 --nemesis kill --nemesis-interval 60 \
+  --force-eviction main,undo --eviction-interval 10
 ```
 
 Omit `--force-eviction` to keep the existing run behavior. Use `main` for
@@ -573,10 +573,14 @@ LazyFS or `--lose-unfsynced-writes`.
 Forced eviction leaves the stock Jepsen nemesis schedule unchanged. In a
 kill-only run, Jepsen alternates `kill` and `start` with randomized spacing;
 `--nemesis-interval` is the mean spacing between operations, not a fixed
-kill-to-kill period. Eviction attempts start halfway into the first interval
-(or halfway through the run if it is shorter), then repeat on that interval
-without waiting for a kill or restart. Each selected action runs on its own
-SQL worker, so a busy worker cannot delay the nemesis or other actions.
+kill-to-kill period. Use `--eviction-interval SECONDS` with `--force-eviction`
+to set an independent cadence in positive whole seconds. The default is 30
+seconds, with attempts scheduled at 30, 60, 90 seconds, and so on, strictly
+before `--time-limit`. Setting it to `10` schedules attempts at 10, 20, 30 seconds,
+and so on. If the interval is at least the time limit, no slots are scheduled.
+
+Each selected action runs on its own SQL worker without waiting for a kill or
+restart. A busy worker cannot delay the nemesis or other actions.
 
 Look for `:force-eviction` in `history.edn`. Each invocation names its target.
 Completions report the relations visited or the undo status and byte counts.

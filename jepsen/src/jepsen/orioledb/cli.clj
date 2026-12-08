@@ -210,6 +210,9 @@
     [nil "--force-eviction TARGETS" "Comma-separated OrioleDB eviction targets: main, undo; independent of LazyFS"
      :parse-fn #(into #{} (map keyword) (str/split % #"," -1))
      :validate [#{#{:main} #{:undo} #{:main :undo}} "Choose main, undo, or main,undo"]]
+    [nil "--eviction-interval SECONDS" "Seconds between forced eviction attempts (default: 30); requires --force-eviction"
+     :parse-fn parse-long
+     :validate [#(and (some? %) (pos? %)) "Must be a positive integer"]]
     [nil "--trace-evictions" "Trace OrioleDB evictions and non-evicting writeback (DEBUG1); defaults to 1s occupancy sampling; ignored with --engine postgres"]
     [nil "--page-stats-interval SECONDS" "Collect and plot OrioleDB pool occupancy (disabled if omitted; ignored with --engine postgres)"
      :parse-fn #(Double/parseDouble %)
@@ -226,10 +229,13 @@
      :validate [pos? "Must be positive"]]]))
 
 (defn opt-fn [parsed]
-  (let [{:keys [lose-unfsynced-writes lazyfs nemesis force-eviction engine]} (:options parsed)]
+  (let [{:keys [lose-unfsynced-writes lazyfs nemesis force-eviction eviction-interval engine]} (:options parsed)]
     (cond-> (sql/opt-fn parsed)
       (and (seq force-eviction) (= :postgres engine))
       (update :errors (fnil conj []) "--force-eviction requires --engine orioledb")
+
+      (and eviction-interval (not (seq force-eviction)))
+      (update :errors (fnil conj []) "--eviction-interval requires --force-eviction")
 
       (and lose-unfsynced-writes (not (and lazyfs (some #{:kill} nemesis))))
       (update :errors (fnil conj []) "--lose-unfsynced-writes requires --lazyfs and --nemesis kill"))))

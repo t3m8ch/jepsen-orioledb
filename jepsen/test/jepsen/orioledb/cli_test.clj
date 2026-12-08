@@ -206,6 +206,18 @@
                 ["--force-eviction" "main" "--engine" "postgres"]]]
     (is (seq (:errors (cli/opt-fn (tools-cli/parse-opts args cli/cli-opts)))))))
 
+(deftest eviction-interval-requires-forced-eviction-and-positive-whole-seconds
+  (let [parse #(cli/opt-fn (tools-cli/parse-opts % cli/cli-opts))
+        args ["--nemesis" "kill" "--nemesis-interval" "60" "--force-eviction" "main,undo"]]
+    (is (nil? (get-in (parse args) [:options :eviction-interval])))
+    (let [{:keys [options errors]} (parse (conj args "--eviction-interval" "10"))]
+      (is (empty? errors))
+      (is (= [60 10] ((juxt :nemesis-interval :eviction-interval) options))))
+    (doseq [interval ["0" "-1" "1.5" "NaN"]]
+      (is (seq (:errors (parse (conj args "--eviction-interval" interval))))))
+    (is (some #{"--eviction-interval requires --force-eviction"}
+              (:errors (parse ["--eviction-interval" "10"]))))))
+
 (deftest stock-kill-schedule-is-independent-of-busy-eviction-workers
   (with-redefs [cli/required-env environment
                 cli/artifact-checksum (constantly "checksum")]
