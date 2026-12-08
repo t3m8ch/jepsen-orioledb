@@ -8,11 +8,11 @@
             [next.jdbc :as jdbc])
   (:import (java.sql SQLException)))
 
-(deftest eviction-runs-on-its-own-interval
-  (let [opts {:nemesis-interval 30 :time-limit 95}
+(deftest default-eviction-interval-is-independent-of-the-nemesis
+  (let [opts {:nemesis-interval 5 :time-limit 95}
         context (gen/context {:concurrency 2})]
     (loop [g (eviction/generator 1 :row opts)
-           expected [15 45 75]]
+           expected [30 60 90]]
       (if-let [t (first expected)]
         (let [[op g] (gen/op g {} context)]
           (is (= [1 :force-eviction {:target :row} (gen/secs->nanos t)]
@@ -23,25 +23,38 @@
       (is (= :pending (first (gen/op g {} (ctx/busy-thread context 0 1)))))
       (is (nil? (gen/op g {} (assoc context :time (gen/secs->nanos 95))))))))
 
+(deftest explicit-eviction-interval-overrides-the-default
+  (let [context (gen/context {:concurrency 2})]
+    (doseq [[interval expected] [[10 [10 20 30 40 50]]
+                                 [20 [20 40]]
+                                 [60 []]
+                                 [90 []]]]
+      (let [opts {:nemesis-interval 60 :eviction-interval interval :time-limit 60}]
+        (loop [g (eviction/generator 1 :row opts)
+               slots (seq expected)]
+          (let [[op next-g] (gen/op g {} context)]
+            (if slots
+              (do (is (= (gen/secs->nanos (first slots)) (:time op)))
+                  (recur next-g (next slots)))
+              (is (nil? op)))))))))
+
 (deftest eviction-skips-missed-slots
   (let [context (gen/context {:concurrency 2})
-        g (eviction/generator 1 :row {:nemesis-interval 30 :time-limit 95})
+        g (eviction/generator 1 :row {:time-limit 95})
         [future _] (gen/op g {} context)
         now (inc (:time future))
         [due g] (gen/op g {} (assoc context :time now))
-        later (gen/secs->nanos 76)
+        later (gen/secs->nanos 91)
         [last-op g] (gen/op g {} (assoc context :time later))]
-    (is (= (gen/secs->nanos 15) (:time future)))
+    (is (= (gen/secs->nanos 30) (:time future)))
     (is (= now (:time due)))
     (is (= later (:time last-op)))
     (is (nil? (gen/op g {} (assoc context :time later))))))
 
-(deftest short-run-still-schedules-eviction
-  (let [context (gen/context {:concurrency 2})
-        g (eviction/generator 1 :row {:nemesis-interval 30 :time-limit 10})
-        [op g] (gen/op g {} context)]
-    (is (= (gen/secs->nanos 5) (:time op)))
-    (is (nil? (gen/op g {} context)))))
+(deftest default-eviction-schedules-no-slots-when-time-limit-is-at-most-30-seconds
+  (let [context (gen/context {:concurrency 2})]
+    (doseq [time-limit [10 30]]
+      (is (nil? (gen/op (eviction/generator 1 :row {:time-limit time-limit}) {} context))))))
 
 (deftest selected-actions-report-results-and-disconnections
   (let [closed (atom 0)
