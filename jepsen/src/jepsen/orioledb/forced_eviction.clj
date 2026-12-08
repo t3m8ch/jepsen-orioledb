@@ -26,13 +26,15 @@
   (op [this _ ctx]
     (let [now (:time ctx)]
       (when (< now cutoff)
-        (when-let [remaining-slots (seq (drop-while #(< % now) slots))]
+        ;; Jepsen asks again after waiting for a future op. Keep the latest
+        ;; due slot on that second poll, but never replay a backlog of slots.
+        (when-let [slots (seq (drop (count (take-while #(<= % now) (rest slots))) slots))]
           (let [op (gen/fill-in-op {:f :force-eviction
                                     :value {:target action}
-                                    :time (first remaining-slots)} ctx)]
+                                    :time (max now (first slots))} ctx)]
             (if (= :pending op)
               [:pending this]
-              [op (assoc this :slots (next remaining-slots))]))))))
+              [op (assoc this :slots (next slots))]))))))
   (update [this _ _ _] this))
 
 (defn generator [worker action opts]
