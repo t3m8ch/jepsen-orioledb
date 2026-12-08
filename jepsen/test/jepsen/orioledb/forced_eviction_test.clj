@@ -25,16 +25,16 @@
 
 (deftest eviction-skips-missed-slots
   (let [context (gen/context {:concurrency 2})
-        g (eviction/generator 1 :row {:nemesis-interval 30 :time-limit 95})]
-    (let [[future _] (gen/op g {} context)
-          now (inc (:time future))
-          [due g] (gen/op g {} (assoc context :time now))
-          later (gen/secs->nanos 76)
-          [last-op g] (gen/op g {} (assoc context :time later))]
-      (is (= (gen/secs->nanos 15) (:time future)))
-      (is (= now (:time due)))
-      (is (= later (:time last-op)))
-      (is (nil? (gen/op g {} (assoc context :time later)))))))
+        g (eviction/generator 1 :row {:nemesis-interval 30 :time-limit 95})
+        [future _] (gen/op g {} context)
+        now (inc (:time future))
+        [due g] (gen/op g {} (assoc context :time now))
+        later (gen/secs->nanos 76)
+        [last-op g] (gen/op g {} (assoc context :time later))]
+    (is (= (gen/secs->nanos 15) (:time future)))
+    (is (= now (:time due)))
+    (is (= later (:time last-op)))
+    (is (nil? (gen/op g {} (assoc context :time later))))))
 
 (deftest short-run-still-schedules-eviction
   (let [context (gen/context {:concurrency 2})
