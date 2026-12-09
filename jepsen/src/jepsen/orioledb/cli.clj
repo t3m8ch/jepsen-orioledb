@@ -201,7 +201,7 @@
      :parse-fn pg-cli/parse-nemesis-spec
      :validate [#(every? #{:kill :pause} %)
                 "Supported faults: kill, pause"]]
-    [nil "--hold-snapshot" "Hold a read-only snapshot and reacquire it after connection loss"]
+    [nil "--hold-snapshot" "Hold a read-only snapshot on txn0 and reacquire it after connection loss; requires --workload append or rw"]
     [nil "--postgres-user USER" "Database user" :default "postgres"]
     [nil "--postgres-port PORT" "Database port"
      :default 5432 :parse-fn parse-long
@@ -230,9 +230,15 @@
      :parse-fn parse-double
      :validate [pos? "Must be positive"]]]))
 
+(def ^:private snapshot-workloads #{:append :rw})
+
 (defn opt-fn [parsed]
-  (let [{:keys [lose-unfsynced-writes lazyfs nemesis force-eviction eviction-interval engine]} (:options parsed)]
+  (let [{:keys [lose-unfsynced-writes lazyfs nemesis force-eviction eviction-interval engine
+                hold-snapshot workload]} (:options parsed)]
     (cond-> (sql/opt-fn parsed)
+      (and hold-snapshot (not (snapshot-workloads workload)))
+      (update :errors (fnil conj []) "--hold-snapshot requires --workload append or rw")
+
       (and (seq force-eviction) (= :postgres engine))
       (update :errors (fnil conj []) "--force-eviction requires --engine orioledb")
 

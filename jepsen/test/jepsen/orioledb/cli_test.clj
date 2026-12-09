@@ -138,6 +138,16 @@
   (doseq [old-value ["hold-snapshot" "kill,hold-snapshot"]]
     (is (seq (:errors (tools-cli/parse-opts ["--nemesis" old-value] cli/cli-opts))))))
 
+(deftest hold-snapshot-requires-a-txn0-workload
+  (let [parse #(cli/opt-fn (tools-cli/parse-opts % cli/cli-opts))]
+    (doseq [workload ["append" "rw"]]
+      (is (empty? (:errors (parse ["--hold-snapshot" "--workload" workload])))
+          workload))
+    (doseq [workload ["internal" "internal-sim" "default-value"]]
+      (let [errors (:errors (parse ["--hold-snapshot" "--workload" workload]))]
+        (is (some #{"--hold-snapshot requires --workload append or rw"} errors)
+            workload)))))
+
 (deftest snapshot-worker-does-not-block-faults-or-consume-workload-concurrency
   (with-redefs [cli/required-env environment
                 cli/artifact-checksum (constantly "checksum")]

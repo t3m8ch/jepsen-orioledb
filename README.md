@@ -291,7 +291,7 @@ for `SELECT 1` before reporting it ready. `kill` sends SIGKILL to the test
 PostgreSQL cgroup, including its backends. It does not simulate VM power loss or
 clear the LazyFS cache unless `--lose-unfsynced-writes` is set.
 
-With the `append` workload, `--hold-snapshot` holds a read-only,
+With the `append` or `rw` workload, `--hold-snapshot` holds a read-only,
 repeatable-read transaction on `txn0`. Combine it with `--nemesis kill` to
 exercise snapshot recovery after a restart. A separate worker checks it at startup,
 after PostgreSQL reports ready, and every two seconds. A check keeps a live
