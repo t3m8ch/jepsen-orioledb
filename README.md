@@ -162,9 +162,9 @@ starts it only on n1 during a test and removes it (including the client) at
 teardown; provisioning alone does not start a database. The command reports
 missing clients and unavailable databases with guidance.
 
-The host test holds the lab lock, so open a separate SSH session using Vagrant's
-connection settings before starting it; `vm:ssh` waits for the test to finish.
-For VMs provisioned before this command was added, run `mise run vm:provision`.
+`mise run vm:ssh -- n1` does not take the lab lock, so you can connect while a
+host test is running. For VMs provisioned before this command was added, run
+`mise run vm:provision`.
 
 ### Restore VMs without recreating them
 
