@@ -38,10 +38,17 @@
   (doseq [[engine preload access-method] [[:postgres "" "heap"]
                                           [:orioledb "orioledb" "orioledb"]]]
     (let [config (db/cluster-config {:engine engine})]
+      (is (str/includes? config "port = 5432\n"))
       (is (str/includes? config (str "shared_preload_libraries = '" preload "'")))
       (is (str/includes? config (str "default_table_access_method = '" access-method "'")))
       (is (str/includes? config "unix_socket_directories = '/var/lib/jepsen'"))))
   (is (= (db/cluster-config {}) (db/cluster-config {:engine :orioledb}))))
+
+(deftest cluster-config-uses-configured-postgres-port
+  (doseq [engine [:postgres :orioledb]]
+    (let [config (db/cluster-config {:engine engine :postgres-port 5433})]
+      (is (str/includes? config "port = 5433\n"))
+      (is (not (str/includes? config "port = 5432"))))))
 
 (def engine-probe-query
   (str "SELECT am.amname FROM pg_class c JOIN pg_am am ON am.oid=c.relam "

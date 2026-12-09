@@ -133,9 +133,11 @@
     :orioledb {:preload "orioledb" :access-method "orioledb"}))
 
 (defn cluster-config [test]
-  (let [{:keys [preload access-method]} (engine-settings test)]
+  (let [{:keys [preload access-method]} (engine-settings test)
+        port (or (:postgres-port test) 5432)]
     (str (slurp (io/resource "orioledb.conf"))
-         "\nshared_preload_libraries = '" preload "'\n"
+         "\nport = " port "\n"
+         "shared_preload_libraries = '" preload "'\n"
          "default_table_access_method = '" access-method "'\n"
          "unix_socket_directories = '/var/lib/jepsen'\n"
          (when (= "orioledb" access-method)

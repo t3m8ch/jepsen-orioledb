@@ -14,14 +14,18 @@
    ["checkpoint_pressure" "#eb6834"]
    ["backend_opportunistic" "#1baf7a"]
    ["backend_reserve" "#96295c"]
-   ["inplace_rewrite" "#ad50b6"]])
+   ["inplace_rewrite" "#ad50b6"]
+   ["forced" "#d49a00"]])
 
 (def trace-prefix
   #"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+ UTC) \[(\d+)\] DEBUG:  orioledb_trace (.*)$")
 (def btree-pattern
   #"event=(btree_evict|btree_writeback) pool=(main|free_tree|catalog) candidate_blkno=(\d+)")
 (def undo-pattern
-  #"event=undo_ring_evict undo_type=(row|page|system) reason=(bgwriter|checkpoint_pressure|backend_opportunistic|backend_reserve|inplace_rewrite) from=(\d+) to=(\d+) bytes=(\d+)")
+  (re-pattern
+   (str "event=undo_ring_evict undo_type=(row|page|system) reason=("
+        (str/join "|" (map first undo-styles))
+        ") from=(\\d+) to=(\\d+) bytes=(\\d+)")))
 
 (defn parse-payload [payload]
   (if-let [[_ event pool blkno] (re-matches btree-pattern payload)]
