@@ -91,6 +91,19 @@
     (is (str/includes? config "orioledb.main_buffers = '8MB'\n"))
     (is (str/includes? config "orioledb.undo_buffers = '32MB'\n"))))
 
+(deftest postgres-port-cli-option-reaches-cluster-config
+  (is (= 5432 (get-in (tools-cli/parse-opts [] cli/cli-opts) [:options :postgres-port])))
+  (let [{:keys [options errors]} (tools-cli/parse-opts ["--postgres-port" "5433"] cli/cli-opts)
+        config (orioledb-db/cluster-config options)]
+    (is (empty? errors))
+    (is (= 5433 (:postgres-port options)))
+    (is (str/includes? config "port = 5433\n"))
+    (is (not (str/includes? config "port = 5432"))))
+  (doseq [args [["--postgres-port" "0"] ["--postgres-port" "-1"]
+                ["--postgres-port" "65536"] ["--postgres-port" "abc"]
+                ["--postgres-port"]]]
+    (is (seq (:errors (tools-cli/parse-opts args cli/cli-opts))) (pr-str args))))
+
 (deftest buffer-cli-size-validation
   (doseq [flag ["--main-buffers" "--undo-buffers"]]
     (doseq [size ["1kB" "8MB" "1GB" "1TB"]]

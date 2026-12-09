@@ -203,7 +203,9 @@
                 "Supported faults: kill, pause"]]
     [nil "--hold-snapshot" "Hold a read-only snapshot and reacquire it after connection loss"]
     [nil "--postgres-user USER" "Database user" :default "postgres"]
-    [nil "--postgres-port PORT" "Database port" :default 5432 :parse-fn parse-long]
+    [nil "--postgres-port PORT" "Database port"
+     :default 5432 :parse-fn parse-long
+     :validate [#(and (some? %) (<= 1 % 65535)) "Must be an integer between 1 and 65535"]]
     [nil "--postgres-sslmode MODE" "JDBC SSL mode" :default "disable"]
     [nil "--lazyfs" "Run PostgreSQL on LazyFS"]
     [nil "--lose-unfsynced-writes" "Drop the LazyFS cache after killing PostgreSQL; requires --lazyfs and --nemesis kill"]
