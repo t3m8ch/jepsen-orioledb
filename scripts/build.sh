@@ -23,8 +23,8 @@ podman build --layers --force-rm --pull=missing --tag localhost/jepsen-orioledb:
   --build-arg LAB_APT_SNAPSHOT \
   --build-arg LAB_BUILD_PACKAGES \
   --build-arg LAB_RUNTIME_PACKAGES \
-  --build-arg LAB_POSTGRES_SHA \
-  --build-arg LAB_ORIOLEDB_SHA \
+  --build-arg LAB_POSTGRES_REF \
+  --build-arg LAB_ORIOLEDB_REF \
   --build-arg LAB_DEBIAN_VERSION \
   --build-arg LAB_PG_CONFIGURE \
   --build-arg LAB_CFLAGS \

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${LAB_POSTGRES_SHA:?}" "${LAB_ORIOLEDB_SHA:?}"
+: "${LAB_POSTGRES_REF:?}" "${LAB_ORIOLEDB_REF:?}"
 : "${LAB_PG_CONFIGURE:?}" "${LAB_CFLAGS:?}" "${LAB_RUNTIME_PACKAGES:?}"
 [[ $(dpkg --print-architecture) == amd64 ]]
 
@@ -18,8 +18,8 @@ cleanup() {
 trap cleanup EXIT
 
 expected=$(awk -F': ' '/^17: / {print $2}' /work/orioledb/.pgtags)
-if [[ $expected != "$LAB_POSTGRES_SHA" ]]; then
-  echo 'PostgreSQL SHA differs from OrioleDB .pgtags' >&2
+if [[ $expected != "$LAB_POSTGRES_REF" ]]; then
+  echo "OrioleDB $LAB_ORIOLEDB_REF expects PostgreSQL 17 ref '$expected' in .pgtags, got '$LAB_POSTGRES_REF'" >&2
   exit 1
 fi
 
@@ -88,10 +88,14 @@ for name in $LAB_RUNTIME_PACKAGES; do
   packages=$(jq --arg name "$name" --arg version "$version" '. + {($name): $version}' <<<"$packages")
 done
 
-jq -n --arg patch_sha256 "$patch_sha256" --arg force_undo_patch_sha256 "$force_undo_patch_sha256" \
+postgres_sha=$(git -C /work/postgres rev-parse HEAD)
+orioledb_sha=$(git -C /work/orioledb rev-parse HEAD)
+jq -n --arg postgres_sha "$postgres_sha" --arg orioledb_sha "$orioledb_sha" \
+  --arg patch_sha256 "$patch_sha256" --arg force_undo_patch_sha256 "$force_undo_patch_sha256" \
   --argjson packages "$packages" --arg configure "$("$prefix/bin/pg_config" --configure)" '
-  {postgres_sha: env.LAB_POSTGRES_SHA,
-   orioledb_sha: env.LAB_ORIOLEDB_SHA, debian_image: env.LAB_DEBIAN_IMAGE,
+  {postgres_ref: env.LAB_POSTGRES_REF, postgres_sha: $postgres_sha,
+   orioledb_ref: env.LAB_ORIOLEDB_REF, orioledb_sha: $orioledb_sha,
+   debian_image: env.LAB_DEBIAN_IMAGE,
    debian_version: env.LAB_DEBIAN_VERSION, apt_snapshot: env.LAB_APT_SNAPSHOT,
    pg_configure: env.LAB_PG_CONFIGURE, cflags: env.LAB_CFLAGS,
    architecture: "amd64", runtime_packages: $packages, pg_config: $configure}

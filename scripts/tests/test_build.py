@@ -1,4 +1,4 @@
-"""Check temporary export cleanup without invoking Podman."""
+"""Check source selection and export cleanup without invoking Podman."""
 import os
 import shutil
 import subprocess
@@ -49,6 +49,8 @@ if [[ $OUTCOME == checksum-error ]]; then printf corrupt >> "$output/pgsql.tar.g
                 self.assertEqual(list(current.parent.glob(".export-*")), [])
                 log = (root / ".cache/build.log").read_text()
                 self.assertIn("stub build log", log)
+                self.assertIn("--build-arg\nLAB_POSTGRES_REF\n", log)
+                self.assertIn("--build-arg\nLAB_ORIOLEDB_REF\n", log)
                 self.assertIn(f"LAB_TRACE_EVICTIONS={int(bool(flags))}\n", log)
                 self.assertIn(f"LAB_FORCE_UNDO_EVICTION={int('--force-undo-eviction' in flags)}\n", log)
                 if not outcome.endswith("-error"):
@@ -58,3 +60,50 @@ if [[ $OUTCOME == checksum-error ]]; then printf corrupt >> "$output/pgsql.tar.g
                 else:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual((current / "previous").read_text(), "keep on failure")
+
+
+class FetchSourceTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.source = Path(tmp.name) / "source"
+        self.dest = Path(tmp.name) / "checkout"
+        self.source.mkdir()
+        self.git(self.source, "init", "-b", "main")
+        self.git(self.source, "config", "user.name", "Test")
+        self.git(self.source, "config", "user.email", "test@example.org")
+        self.git(self.source, "commit", "--allow-empty", "-m", "Release")
+        self.sha = self.git(self.source, "rev-parse", "HEAD")
+        self.git(self.source, "tag", "patches17_23")
+        self.git(self.source, "tag", "-a", "v1.10.3", "-m", "Release")
+        self.git(self.source, "commit", "--allow-empty", "-m", "Later commit")
+
+    def git(self, repo, *args):
+        return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+
+    def fetch(self, ref):
+        script = SCRIPT.parents[1] / "build/fetch-source.sh"
+        return subprocess.run(["bash", script, self.source.as_uri(), ref, self.dest],
+                              capture_output=True, text=True)
+
+    def test_tag_is_visible_to_configure_even_with_a_matching_branch(self):
+        self.git(self.source, "branch", "patches17_23")
+        result = self.fetch("patches17_23")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git(self.dest, "describe", "--tags", "--exact-match"), "patches17_23")
+        self.assertEqual(self.git(self.dest, "rev-parse", "HEAD"), self.sha)
+
+    def test_annotated_tag_checks_out_the_commit(self):
+        result = self.fetch("v1.10.3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git(self.dest, "rev-parse", "HEAD"), self.sha)
+        self.assertEqual(self.git(self.dest, "tag"), "v1.10.3")
+
+    def test_sha_checkout_omits_tags_on_the_same_commit(self):
+        result = self.fetch(self.sha)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git(self.dest, "rev-parse", "HEAD"), self.sha)
+        self.assertEqual(self.git(self.dest, "tag"), "")
+
+    def test_branch_without_a_matching_tag_is_rejected(self):
+        self.assertNotEqual(self.fetch("main").returncode, 0)

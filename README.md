@@ -336,15 +336,24 @@ and `jepsen/store/`, plus the shared runtime state described above.
 
 ## Reproducibility and Build
 
-`mise.toml` pins the OrioleDB and patched PostgreSQL SHAs, the Debian OCI image
+`mise.toml` pins the OrioleDB and patched PostgreSQL revisions, the Debian OCI image
 by digest, the APT snapshot, package sets, and compilation parameters. The Debian release,
 architecture, and snapshot are identical for the builder and VMs. The Vagrant box version
 is pinned in the `Vagrantfile`. Floating branches are not used in normal builds.
 
-To change the OrioleDB version, update `LAB_ORIOLEDB_SHA`, read `.pgtags` from **that
-commit**, and set the corresponding PostgreSQL 17 SHA in `LAB_POSTGRES_SHA`.
-The build script verifies this pair; OrioleDB also checks the patchset during compilation.
-Dependency and image updates are explicit changes to tracked files.
+Set `LAB_ORIOLEDB_REF` to a tag name or a full commit SHA. Copy the value of the
+`17` entry from that revision's `.pgtags` into `LAB_POSTGRES_REF` exactly as written.
+For example, OrioleDB 1.10.3 uses the following pair.
+
+```toml
+LAB_ORIOLEDB_REF = "v1.10.3"
+LAB_POSTGRES_REF = "patches17_23"
+```
+
+The builder checks that the PostgreSQL ref matches `.pgtags`. When given a tag,
+it keeps that tag locally so PostgreSQL's `configure` can identify the patchset.
+When given a full SHA, it fetches only the commit, even if that commit also has
+a release tag. OrioleDB checks the patchset again during compilation.
 
 The builder runs as an unprivileged user. The PostgreSQL stage compiles and
 installs PostgreSQL and contrib into `/opt/jepsen/pgsql`. The OrioleDB stage
@@ -357,8 +366,9 @@ The final `FROM scratch` stage contains only `pgsql.tar.gz`, `build-info.json`,
 `SHA256SUMS`, `ldd.txt`, and `smoke.log`. `podman build --output type=local,dest=...`
 exports these files to the host. After successful checksum verification, the result
 replaces `.cache/artifacts/current/`. The full build log is stored in `.cache/build.log`.
-`build-info.json` is also included in the installation archive. It contains revisions,
-build parameters, and exact runtime package versions. Traced builds also record
+`build-info.json` is also included in the installation archive. It records the requested
+`postgres_ref` and `orioledb_ref`, the checked-out commit IDs in `postgres_sha` and
+`orioledb_sha`, build parameters, and exact runtime package versions. Traced builds also record
 `eviction_trace_patch_sha256`, the SHA-256 of the eviction-trace and undo-buffer-stats
 patch bytes concatenated in application order. Opt-in forced undo builds also record
 `force_undo_eviction_patch_sha256` for their additional patch.
@@ -369,9 +379,10 @@ of compilation results and the Jepsen concurrent schedule is not guaranteed.
 ## Binary Cache
 
 Podman manages the cache. Compilation runs in `RUN`, so a repeated
-`mise run build` uses the existing layers. Changing source SHAs, build args,
+`mise run build` uses the existing layers. Changing source refs, build args,
 the Containerfile, or a container build script causes the affected steps to run again.
-There is no custom cache key. The current result is tagged
+Podman can reuse the cached checkout if an upstream tag moves without changing its name.
+Use `mise run cache:inspect` to check the exact commits in the export. The current result is tagged
 `localhost/jepsen-orioledb:build`.
 
 Before each test, the project builds and exports using the current parameters:

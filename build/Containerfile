@@ -20,10 +20,9 @@ LABEL io.jepsen.orioledb.build=true
 USER builder
 WORKDIR /work
 
-ARG LAB_POSTGRES_SHA
-RUN git init /work/postgres \
-  && git -C /work/postgres fetch --depth=1 https://github.com/orioledb/postgres.git "$LAB_POSTGRES_SHA" \
-  && git -C /work/postgres checkout --detach FETCH_HEAD
+COPY --chmod=0755 fetch-source.sh /usr/local/bin/fetch-source.sh
+ARG LAB_POSTGRES_REF
+RUN /usr/local/bin/fetch-source.sh https://github.com/orioledb/postgres.git "$LAB_POSTGRES_REF" /work/postgres
 
 COPY --chmod=0755 build-postgres.sh /usr/local/bin/build-postgres.sh
 ARG LAB_PG_CONFIGURE
@@ -31,10 +30,8 @@ ARG LAB_CFLAGS
 RUN --network=none /usr/local/bin/build-postgres.sh
 
 FROM postgres AS builder
-ARG LAB_ORIOLEDB_SHA
-RUN git init /work/orioledb \
-  && git -C /work/orioledb fetch --depth=1 https://github.com/orioledb/orioledb.git "$LAB_ORIOLEDB_SHA" \
-  && git -C /work/orioledb checkout --detach FETCH_HEAD
+ARG LAB_ORIOLEDB_REF
+RUN /usr/local/bin/fetch-source.sh https://github.com/orioledb/orioledb.git "$LAB_ORIOLEDB_REF" /work/orioledb
 
 COPY --chmod=0755 build-orioledb.sh /usr/local/bin/build-orioledb.sh
 COPY --chmod=0644 patches/orioledb-eviction-trace.patch /work/patches/orioledb-eviction-trace.patch
