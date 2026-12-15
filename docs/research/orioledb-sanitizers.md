@@ -118,10 +118,11 @@ tracking off (`Makefile:421–427`).
 
 See the [run instructions](../../README.md#check-memory-access-and-undefined-behavior).
 The [build](../../build/build-orioledb.sh) uses the GCC profile with
-`-Wall -Werror`, including `-Wmaybe-uninitialized`. The
+`-Wall -Werror`, including `-Wmaybe-uninitialized`, and omits upstream's
+`-coverage -fprofile-update=atomic` flags in Valgrind mode because the lab
+does not collect code coverage. The
 [server wrapper](../../build/instrumented-postgres.sh) supplies the same
-runtime options for the build smoke test and every VM start. It redirects
-gcov files to a writable directory separate from the Memcheck logs.
+runtime options for the build smoke test and every VM start.
 
 **Read the actual Memcheck diagnostics even when the summary is missing.**
 Jepsen 0.3.15 normally calls `db/kill!` before downloading logs

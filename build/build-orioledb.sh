@@ -60,7 +60,7 @@ if [[ $mode != none ]]; then
             "LDFLAGS_SL=-lubsan -fsanitize=address -fsanitize=undefined -lasan")
   else
     cp valgrind.supp "$prefix/"
-    flags+=("CFLAGS_SL=$cflags -coverage -fprofile-update=atomic -flto")
+    flags+=("CFLAGS_SL=$cflags -flto")
     export PGCTLTIMEOUT=3000
   fi
 fi
