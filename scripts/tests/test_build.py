@@ -11,7 +11,8 @@ SCRIPT = Path(__file__).resolve().parents[1] / "build.sh"
 
 class BuildTests(unittest.TestCase):
     def test_exports_are_cleaned_and_previous_artifact_survives_failure(self):
-        for outcome in ("build-error", "checksum-error", "plain", "trace", "forced", "both"):
+        for outcome in ("build-error", "checksum-error", "plain", "trace", "forced", "both",
+                        "sanitize", "valgrind"):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / "scripts").mkdir()
@@ -28,6 +29,7 @@ for arg in "$@"; do
   case "$arg" in type=local,dest=*) output=${arg#type=local,dest=} ;; esac
 done
 echo "stub build log"
+echo "$LAB_CFLAGS / $LAB_RUNTIME_PACKAGES"
 printf '%s\n' "$@"
 printf new > "$output/pgsql.tar.gz"
 if [[ $OUTCOME == build-error ]]; then exit 7; fi
@@ -39,19 +41,25 @@ if [[ $OUTCOME == checksum-error ]]; then printf corrupt >> "$output/pgsql.tar.g
                     "trace": ["--trace-evictions"],
                     "forced": ["--force-undo-eviction"],
                     "both": ["--force-undo-eviction", "--trace-evictions"],
+                    "sanitize": ["--instrumentation=sanitize"],
+                    "valgrind": ["--instrumentation", "valgrind"],
                 }.get(outcome, [])
                 result = subprocess.run(
                     ["bash", "scripts/build.sh", *flags],
                     cwd=root, capture_output=True, text=True,
                     env=dict(os.environ, PATH=str(binary) + os.pathsep + os.environ["PATH"],
-                             OUTCOME=outcome),
+                             LAB_CFLAGS="-O2", LAB_RUNTIME_PACKAGES="libc6", OUTCOME=outcome),
                 )
                 self.assertEqual(list(current.parent.glob(".export-*")), [])
                 log = (root / ".cache/build.log").read_text()
                 self.assertIn("stub build log", log)
                 self.assertIn("--build-arg\nLAB_POSTGRES_REF\n", log)
                 self.assertIn("--build-arg\nLAB_ORIOLEDB_REF\n", log)
-                self.assertIn(f"LAB_TRACE_EVICTIONS={int(bool(flags))}\n", log)
+                mode = outcome if outcome in ("sanitize", "valgrind") else "none"
+                self.assertIn(f"LAB_INSTRUMENTATION={mode}\n", log)
+                self.assertEqual("-DUSE_VALGRIND / libc6 valgrind" in log, mode == "valgrind")
+                trace = outcome in ("trace", "forced", "both")
+                self.assertIn(f"LAB_TRACE_EVICTIONS={int(trace)}\n", log)
                 self.assertIn(f"LAB_FORCE_UNDO_EVICTION={int('--force-undo-eviction' in flags)}\n", log)
                 if not outcome.endswith("-error"):
                     self.assertEqual(result.returncode, 0, result.stderr)

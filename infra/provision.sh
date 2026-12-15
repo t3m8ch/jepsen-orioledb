@@ -28,7 +28,7 @@ read -r -a packages <<< "$runtime_packages"
 
 apt-get -o Acquire::Retries=3 install -y --no-install-recommends "${packages[@]}" sudo openssh-server \
   ca-certificates curl wget tar gzip bzip2 unzip procps psmisc iproute2 iptables util-linux \
-  coreutils findutils chrony build-essential ntpdate netcat-openbsd
+  coreutils findutils chrony build-essential ntpdate netcat-openbsd libasan8 libubsan1 valgrind
 
 id postgres &>/dev/null || useradd --system --create-home --home-dir /var/lib/postgresql --shell /bin/bash postgres
 install -d -o postgres -g postgres -m 0755 /opt/jepsen /var/lib/jepsen /var/log/jepsen

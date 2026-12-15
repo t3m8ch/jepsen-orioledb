@@ -91,6 +91,16 @@ class TestRunnerTests(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(runner.build_flags(args), flags)
 
+    def test_instrumentation_composes_with_engine_and_patches(self):
+        flags = load_runner().build_flags
+        self.assertEqual(flags(["--instrumentation=none"]), [])
+        self.assertEqual(flags(["--instrumentation", "sanitize", "--trace-evictions"]),
+                         ["--instrumentation", "sanitize", "--trace-evictions"])
+        self.assertEqual(flags(["--engine=postgres", "--instrumentation=valgrind"]),
+                         ["--instrumentation", "valgrind"])
+        self.assertEqual(flags(["--instrumentation=valgrind", "--force-eviction=undo"]),
+                         ["--instrumentation", "valgrind", "--force-undo-eviction"])
+
     def test_failed_build_does_not_start_jepsen(self):
         runner = load_runner()
         with patch.object(runner.subprocess, "run", side_effect=

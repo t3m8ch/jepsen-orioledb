@@ -14,6 +14,7 @@ def build_flags(args):
     """Return the build flags required by the selected Jepsen options."""
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
     parser.add_argument("--engine", default="orioledb")
+    parser.add_argument("--instrumentation", default="none")
     parser.add_argument(TRACE_FLAG, action="store_true")
     parser.add_argument("--force-eviction")
 
@@ -24,12 +25,16 @@ def build_flags(args):
     except argparse.ArgumentError:
         # Leave CLI errors to Jepsen, which still receives the original arguments.
         return []
-    if options.engine != "orioledb":
-        return []
-    targets = set((options.force_eviction or "").split(","))
-    if "undo" in targets and targets <= {"main", "undo"}:
-        return ["--force-undo-eviction"]
-    return [TRACE_FLAG] if options.trace_evictions else []
+    flags = []
+    if options.instrumentation != "none":
+        flags.extend(["--instrumentation", options.instrumentation])
+    if options.engine == "orioledb":
+        targets = set((options.force_eviction or "").split(","))
+        if "undo" in targets and targets <= {"main", "undo"}:
+            flags.append("--force-undo-eviction")
+        elif options.trace_evictions:
+            flags.append(TRACE_FLAG)
+    return flags
 
 
 def main():

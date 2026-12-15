@@ -1,5 +1,28 @@
 (ns jepsen.orioledb.checker
-  (:require [jepsen.checker :as checker]))
+  (:require [clojure.java.io :as io]
+            [jepsen.checker :as checker]
+            [jepsen.store :as store]))
+
+;; Jepsen kills the server before collecting logs. Memcheck can lose its
+;; summary, so also match the diagnostics and the first frame of a report.
+(def ^:private memcheck-error
+  #"==\s+(?:Invalid |Mismatched |Conditional jump|Use of uninitialised|Syscall param|Uninitialised byte|Unaddressable byte|Source and destination overlap|Process terminating|ERROR SUMMARY: [1-9]|at 0x)")
+
+(defn instrumentation-checker []
+  (reify checker/Checker
+    (check [_ {:keys [instrumentation nodes] :as test} _ _]
+      (if-not (#{:sanitize :valgrind} instrumentation)
+        {:valid? true :disabled true}
+        (let [log (store/path test (first nodes) "instrumentation.log")]
+          (if (or (not (.isFile log)) (and (= :valgrind instrumentation) (zero? (.length log))))
+            {:valid? :unknown :error :missing-instrumentation-log}
+            (with-open [reader (io/reader log)]
+              (let [lines (line-seq reader)
+                    error (if (= :sanitize instrumentation)
+                            (first lines)
+                            (first (filter #(re-find memcheck-error %) lines)))]
+                (cond-> {:valid? (nil? error)}
+                  error (assoc :error error))))))))))
 
 (defn lose-unfsynced-writes-checker []
   (reify checker/Checker
