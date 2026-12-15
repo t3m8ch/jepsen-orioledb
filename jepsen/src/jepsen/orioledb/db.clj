@@ -111,7 +111,8 @@
 (defn install! [test]
   (let [artifact (:artifact test)
         facts (json/parse-string (slurp (io/file artifact "build-info.json")) true)]
-    (when-not (= (name (:instrumentation test :none)) (:instrumentation facts "none"))
+    (when-not (= (name (:instrumentation test :none))
+                 (:instrumentation facts "none"))
       (throw (ex-info "Build instrumentation does not match the test" {})))
     (check-runtime! facts)
     ;; Upload into an unprivileged staging directory, then verify as root.
@@ -300,7 +301,8 @@ log_line_prefix = '%m [%p] '
                  build-info-file "build-info.json"
                  (str log-dir "/postgresql.conf") "postgresql.conf"
                  (str log-dir "/pg_hba.conf") "pg_hba.conf"}
-          (#{:sanitize :valgrind} (:instrumentation test)) (assoc diagnostics-log "instrumentation.log")
+          (#{:sanitize :valgrind} (:instrumentation test))
+          (assoc diagnostics-log "instrumentation.log")
           (page-stats/enabled? test) (assoc page-stats/log-file "page-stats.jsonl")
           (and (:lazyfs test) (cu/exists? (:log-file pg-lazyfs)))
           (assoc (:log-file pg-lazyfs) "lazyfs.log"))))))
