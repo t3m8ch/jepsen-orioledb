@@ -56,8 +56,6 @@ if [[ $mode != none ]]; then
   cflags="$("$prefix/bin/pg_config" --cflags_sl) -Werror"
   if [[ $mode == sanitize ]]; then
     LAB_RUNTIME_PACKAGES+=" libasan8 libubsan1"
-    # Debian 12 GCC warns about lockNo in OrioleDB 1.10.3's descr.c under ASan.
-    cflags+=" -Wno-error=maybe-uninitialized"
     flags+=("CFLAGS_SL=$cflags -fno-omit-frame-pointer -fsanitize=alignment -fsanitize=address -fsanitize=undefined -fno-sanitize-recover=all -fno-sanitize=nonnull-attribute -fstack-protector"
             "LDFLAGS_SL=-lubsan -fsanitize=address -fsanitize=undefined -lasan")
   else

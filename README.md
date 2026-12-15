@@ -1,6 +1,6 @@
 # OrioleDB + Jepsen: Local Testbed
 
-Five Debian 12 VMs running under libvirt/KVM, PostgreSQL 17 + OrioleDB built in
+Five Debian 13 VMs running under libvirt/KVM, PostgreSQL 17 + OrioleDB built in
 rootless Podman, and Jepsen running on the controlling Linux host. Jepsen currently uses
 **only n1**. There is no replication, failover, or topology selection.
 PostgreSQL runs directly in the VM, without a container.
@@ -32,15 +32,22 @@ management interface and an isolated test network; synced folders are disabled.
 
 ## Shared Local Lab
 
-All checkouts and Git worktrees for the same user share **one set of five VMs**.
+All Debian 13 checkouts and Git worktrees for the same user share **one set of five VMs**.
 Mise tasks use `${XDG_STATE_HOME:-$HOME/.local/state}/jepsen-orioledb/` for:
 
-- `vagrant/`: Vagrant machine identities and SSH keys;
+- `debian-13/vagrant/`: Vagrant machine identities and SSH keys;
+- `debian-13/baseline.json`: identities of the VMs in the saved baseline;
 - `lab.lock`: an exclusive lock held for the full command, including the entire Jepsen test.
 
 These are local runtime files, never committed to Git. VM disks remain in the system
 libvirt storage pool. Build exports and test results stay in the invoking checkout.
 Use the same `XDG_STATE_HOME` in all agent sessions; changing it selects separate state.
+
+When switching from Debian 12, halt the old VMs from a Debian 12 checkout
+first. Both labs use the same test IPs. Run `mise run vm:up -- n1` from this
+checkout to provision a new Debian 13 node. The old domains, disks, SSH keys
+and baseline stay separate. Create a new baseline after provisioning all
+five Debian 13 VMs if you use `vm:reset`.
 
 VM operations (including status, except `vm:ssh`), builds, cache verification/pruning,
 and tests wait for this shared lock. `lab:run` holds it continuously from the build
@@ -122,7 +129,7 @@ provisioned on first boot.
 Check the libvirt allocation and what the guest sees:
 
 ```sh
-LC_ALL=C virsh -c qemu:///system dominfo jepsen-orioledbn1 | grep 'Max memory'
+LC_ALL=C virsh -c qemu:///system dominfo jepsen-orioledb-d13-n1 | grep 'Max memory'
 mise exec -- python3 scripts/lab.py --no-lock vagrant ssh n1 -c 'grep ^MemTotal: /proc/meminfo'
 ```
 
@@ -249,12 +256,7 @@ mise run test:run -- --instrumentation valgrind --time-limit 30 --concurrency 2 
   JDBC timeouts, concurrency and request rate stay unchanged.
 
 Both modes use the [upstream settings](docs/research/orioledb-sanitizers.md)
-with leak detection off. On an older VM, install the guest packages once
-using the lab's configured APT snapshot.
-
-```sh
-mise exec -- python3 scripts/lab.py vagrant ssh n1 -c 'sudo apt-get update && sudo apt-get install -y --no-install-recommends libasan8 libubsan1 valgrind'
-```
+with leak detection off. VM provisioning installs the required packages.
 
 The build smoke test and every VM restart use the selected mode.
 Check `build-info.json` for the mode and package versions. Jepsen collects
