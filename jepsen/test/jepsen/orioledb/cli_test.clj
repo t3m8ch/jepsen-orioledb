@@ -190,6 +190,14 @@
     (is (= :repeatable-read
            (model ["--isolation" "repeatable-read" "--expected-consistency-model" "repeatable-read"])))))
 
+(deftest instrumentation-options
+  (let [parse #(cli/opt-fn (tools-cli/parse-opts % cli/cli-opts))]
+    (is (= :none (get-in (parse []) [:options :instrumentation])))
+    (is (empty? (:errors (parse ["--instrumentation" "sanitize"]))))
+    (is (empty? (:errors (parse ["--instrumentation=valgrind" "--engine=postgres"]))))
+    (is (seq (:errors (parse ["--instrumentation=sanitize" "--engine=postgres"]))))
+    (is (seq (:errors (parse ["--instrumentation=other"]))))))
+
 (deftest lose-unfsynced-writes-requires-lazyfs-and-kill
   (doseq [[args valid?] [[[] true]
                          [["--lose-unfsynced-writes"] false]

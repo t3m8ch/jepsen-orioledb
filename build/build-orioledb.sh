@@ -10,8 +10,12 @@ pgdata=/work/smoke-data
 jobs=${LAB_BUILD_JOBS:-4}
 
 cleanup() {
+  local result=$?
   if [[ -s $pgdata/postmaster.pid ]]; then
     "$prefix/bin/pg_ctl" -D "$pgdata" -m immediate -w stop || true
+  fi
+  if (( result != 0 )); then
+    cat /out/smoke.log /work/diagnostics/*log* >&2 2>/dev/null || true
   fi
 }
 
@@ -41,14 +45,38 @@ if [[ $LAB_FORCE_UNDO_EVICTION == 1 ]]; then
   git apply "$patch"
   force_undo_patch_sha256=$(sha256sum "$patch" | cut -d ' ' -f 1)
 fi
-make -j "$jobs" USE_PGXS=1 IS_DEV=1 PG_CONFIG="$prefix/bin/pg_config"
-make USE_PGXS=1 IS_DEV=1 PG_CONFIG="$prefix/bin/pg_config" install
+mode=${LAB_INSTRUMENTATION:-none}
+flags=(USE_PGXS=1 IS_DEV=1 PG_CONFIG="$prefix/bin/pg_config")
+server="$prefix/bin/postgres"
+if [[ $mode != none ]]; then
+  server="$server-$mode"
+  install -m 755 /usr/local/bin/instrumented-postgres.sh "$server"
+  export LAB_DIAGNOSTICS_DIR=/work/diagnostics
+  mkdir "$LAB_DIAGNOSTICS_DIR"
+  cflags="$("$prefix/bin/pg_config" --cflags_sl) -Werror"
+  if [[ $mode == sanitize ]]; then
+    LAB_RUNTIME_PACKAGES+=" libasan8 libubsan1"
+    # Debian 12 GCC warns about lockNo in OrioleDB 1.10.3's descr.c under ASan.
+    cflags+=" -Wno-error=maybe-uninitialized"
+    flags+=("CFLAGS_SL=$cflags -fno-omit-frame-pointer -fsanitize=alignment -fsanitize=address -fsanitize=undefined -fno-sanitize-recover=all -fno-sanitize=nonnull-attribute -fstack-protector"
+            "LDFLAGS_SL=-lubsan -fsanitize=address -fsanitize=undefined -lasan")
+  else
+    cp valgrind.supp "$prefix/"
+    flags+=("CFLAGS_SL=$cflags -coverage -fprofile-update=atomic -flto")
+    export PGCTLTIMEOUT=3000
+  fi
+fi
+make -j "$jobs" "${flags[@]}" install
 
 # Fail for any missing shared library, including the extension's dependencies.
 ldd "$prefix/bin/postgres" "$prefix/lib/orioledb.so" >/out/ldd.txt
 if grep -q 'not found' /out/ldd.txt; then
   cat /out/ldd.txt >&2
   exit 1
+fi
+if [[ $mode == sanitize ]]; then
+  grep -q 'libasan.so' /out/ldd.txt
+  grep -q 'libubsan.so' /out/ldd.txt
 fi
 
 # Smoke test
@@ -60,7 +88,7 @@ listen_addresses = ''
 unix_socket_directories = '/work'
 CONF
 
-"$prefix/bin/pg_ctl" -D "$pgdata" -l /out/smoke.log -w start
+"$prefix/bin/pg_ctl" -D "$pgdata" -p "$server" -l /out/smoke.log -w start
 "$prefix/bin/psql" -h /work -d postgres -v ON_ERROR_STOP=1 <<'SQL'
 CREATE EXTENSION orioledb;
 CREATE TABLE smoke (id int PRIMARY KEY, value text) USING orioledb;
@@ -77,9 +105,18 @@ else
 fi
 
 "$prefix/bin/pg_ctl" -D "$pgdata" -m fast -w stop
-"$prefix/bin/pg_ctl" -D "$pgdata" -l /out/smoke.log -w start
+"$prefix/bin/pg_ctl" -D "$pgdata" -p "$server" -l /out/smoke.log -w start
 [[ $("$prefix/bin/psql" -h /work -d postgres -Atc 'SELECT value FROM smoke WHERE id = 1') == ok ]]
 "$prefix/bin/pg_ctl" -D "$pgdata" -m fast -w stop
+
+if [[ $mode == valgrind ]]; then
+  grep -q 'Command: .*/postgres ' "$LAB_DIAGNOSTICS_DIR"/pid-*.log
+  if grep -E 'Process terminating|ERROR SUMMARY: [1-9]' "$LAB_DIAGNOSTICS_DIR"/pid-*.log; then
+    exit 1
+  fi
+elif [[ $mode == sanitize ]] && compgen -G "$LAB_DIAGNOSTICS_DIR/*san.log.*" >/dev/null; then
+  exit 1
+fi
 
 # Build facts travel with the installation and are collected through LogFiles.
 packages='{}'
@@ -98,6 +135,7 @@ jq -n --arg postgres_sha "$postgres_sha" --arg orioledb_sha "$orioledb_sha" \
    debian_image: env.LAB_DEBIAN_IMAGE,
    debian_version: env.LAB_DEBIAN_VERSION, apt_snapshot: env.LAB_APT_SNAPSHOT,
    pg_configure: env.LAB_PG_CONFIGURE, cflags: env.LAB_CFLAGS,
+   instrumentation: env.LAB_INSTRUMENTATION,
    architecture: "amd64", runtime_packages: $packages, pg_config: $configure}
    + (if $patch_sha256 == "" then {} else {eviction_trace_patch_sha256: $patch_sha256} end)
    + (if $force_undo_patch_sha256 == "" then {} else {force_undo_eviction_patch_sha256: $force_undo_patch_sha256} end)

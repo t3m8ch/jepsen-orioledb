@@ -24,6 +24,8 @@
 (def log-dir "/var/log/jepsen")
 (def log-file (str log-dir "/postgresql.log"))
 (def build-info-file (str log-dir "/build-info.json"))
+(def diagnostics-dir (str log-dir "/instrumentation"))
+(def diagnostics-log (str diagnostics-dir ".log"))
 (def pg-lazyfs
   (lazyfs/lazyfs {:dir data-dir
                   :user "postgres"
@@ -65,16 +67,13 @@
       (stop-unit!))))
 
 (defn await-sql! [test]
-  (util/timeout 60000 (throw (ex-info "PostgreSQL SELECT 1 readiness deadline exceeded" {}))
-                (loop [attempt 1]
-                  (when-let [failure (try
-                                       (sql! test "SELECT 1")
-                                       nil
-                                       (catch SQLException e e))]
-                    (when (= attempt 60)
-                      (throw (ex-info "PostgreSQL SELECT 1 readiness attempts exhausted" {} failure)))
+  (util/timeout (if (= :valgrind (:instrumentation test)) 300000 60000)
+                (throw (ex-info "PostgreSQL SELECT 1 readiness deadline exceeded" {}))
+                (loop []
+                  (when-not (try (sql! test "SELECT 1") true
+                                 (catch SQLException _ false))
                     (Thread/sleep 1000)
-                    (recur (inc attempt))))))
+                    (recur)))))
 
 (defn start! [test]
   (if (= "active" (unit-state))
@@ -89,7 +88,10 @@
                     "--property=TimeoutStopSec=60s"
                     (str "--property=StandardOutput=append:" log-file)
                     "--property=StandardError=inherit"
-                    (binary "postgres") :-D data-dir))
+                    (binary (case (:instrumentation test)
+                              :sanitize "postgres-sanitize"
+                              :valgrind "postgres-valgrind"
+                              "postgres")) :-D data-dir))
       (info "Started transient PostgreSQL service" postgres-unit)))
   (await-sql! test)
   (info "PostgreSQL ready: SELECT 1 succeeded")
@@ -109,6 +111,8 @@
 (defn install! [test]
   (let [artifact (:artifact test)
         facts (json/parse-string (slurp (io/file artifact "build-info.json")) true)]
+    (when-not (= (name (:instrumentation test :none)) (:instrumentation facts "none"))
+      (throw (ex-info "Build instrumentation does not match the test" {})))
     (check-runtime! facts)
     ;; Upload into an unprivileged staging directory, then verify as root.
     (let [remote (str (c/exec :mktemp :-d "/tmp/jepsen-artifact.XXXXXXXX") "/pgsql.tar.gz")]
@@ -197,6 +201,10 @@ log_line_prefix = '%m [%p] '
     :cache-cleared))
 
 (defn setup-cluster! [test]
+  (when (#{:sanitize :valgrind} (:instrumentation test))
+    (c/sudo "postgres"
+            (c/exec :rm :-rf diagnostics-dir diagnostics-log)
+            (c/exec :mkdir diagnostics-dir)))
   (c/su
    (c/exec :install :-d :-o "postgres" :-g "postgres" :-m "0755" data-dir)
    (c/exec :truncate :-s 0 log-file)
@@ -276,6 +284,12 @@ log_line_prefix = '%m [%p] '
       db/LogFiles
       (log-files [_ test _node]
         (page-stats/stop!)
+        ;; Keep PID headers and download all reports in one SSH transfer.
+        (when (#{:sanitize :valgrind} (:instrumentation test))
+          (c/sudo "postgres"
+                  (c/exec :bash :-ec "find \"$1\" -maxdepth 1 -type f -exec tail -v -n +1 {} + > \"$2\""
+                          "bash" diagnostics-dir diagnostics-log)
+                  (c/exec :chmod "0644" diagnostics-log)))
         ;; PGDATA is 0700; stage copies readable by the SSH user for Jepsen download.
         (c/su
          (doseq [filename ["postgresql.conf" "pg_hba.conf"]]
@@ -286,6 +300,7 @@ log_line_prefix = '%m [%p] '
                  build-info-file "build-info.json"
                  (str log-dir "/postgresql.conf") "postgresql.conf"
                  (str log-dir "/pg_hba.conf") "pg_hba.conf"}
+          (#{:sanitize :valgrind} (:instrumentation test)) (assoc diagnostics-log "instrumentation.log")
           (page-stats/enabled? test) (assoc page-stats/log-file "page-stats.jsonl")
           (and (:lazyfs test) (cu/exists? (:log-file pg-lazyfs)))
           (assoc (:log-file pg-lazyfs) "lazyfs.log"))))))

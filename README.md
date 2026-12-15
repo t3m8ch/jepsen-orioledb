@@ -231,6 +231,38 @@ creating the OrioleDB extension and uses standard `heap` tables. All workloads,
 isolation options, and faults work with either engine. The selected engine is
 saved as `:engine` in the test metadata and prefixes the test name in `jepsen/store/`.
 
+### Check memory access and undefined behavior
+
+`--instrumentation` defaults to `none`. Select one mode per run.
+
+```sh
+mise run test:run -- --instrumentation sanitize --time-limit 30 --concurrency 4 --rate 10
+mise run test:run -- --instrumentation valgrind --time-limit 30 --concurrency 2 --rate 5
+```
+
+- `sanitize` builds the OrioleDB extension with ASan and UBSan. It requires
+  `--engine orioledb`, the default engine.
+- `valgrind` enables PostgreSQL's memory context annotations and runs the
+  server under Memcheck with OrioleDB's suppressions. Both engines work.
+  Allow for higher RAM usage and lower throughput. SQL readiness gets 300
+  seconds and the final recovery window with faults gets 60 seconds.
+  JDBC timeouts, concurrency and request rate stay unchanged.
+
+Both modes use the [upstream settings](docs/research/orioledb-sanitizers.md)
+with leak detection off. On an older VM, install the guest packages once
+using the lab's configured APT snapshot.
+
+```sh
+mise exec -- python3 scripts/lab.py vagrant ssh n1 -c 'sudo apt-get update && sudo apt-get install -y --no-install-recommends libasan8 libubsan1 valgrind'
+```
+
+The build smoke test and every VM restart use the selected mode.
+Check `build-info.json` for the mode and package versions. Jepsen collects
+the per-process reports in the node's `instrumentation.log`. An empty log
+is normal with sanitizers. The `:instrumentation` checker reports the first
+finding even if the workload passes. It scans Memcheck messages because
+`SIGKILL` can prevent the final error summary from being written.
+
 ### Run on LazyFS
 
 On an already provisioned `n1`, run the optional LazyFS provisioner once (or
