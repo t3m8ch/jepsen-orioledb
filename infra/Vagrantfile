@@ -1,9 +1,9 @@
 # Run through mise so the build and provisioning use the same Debian inputs.
 Vagrant.configure("2") do |config|
-  config.vm.box = "debian/bookworm64"
-  config.vm.box_version = "12.20260519.1"
+  config.vm.box = "debian/trixie64"
+  config.vm.box_version = "13.20260519.1"
   config.vm.box_download_checksum_type = "sha256"
-  config.vm.box_download_checksum = "a7d25c16b12f22214cfd8f612e1d207334be275a57da1011b1f2d00ec77815b2"
+  config.vm.box_download_checksum = "69ece6e82bed2511b053c305d256cba6772abecbd424de59675630d44bc8b022"
   config.vm.synced_folder ".", "/vagrant", disabled: true
   config.ssh.insert_key = true
 
@@ -19,7 +19,7 @@ Vagrant.configure("2") do |config|
     lv.uri = "qemu:///system"
     lv.driver = "kvm"
     lv.cpus = 2
-    lv.default_prefix = "jepsen-orioledb"
+    lv.default_prefix = "jepsen-orioledb-d13-"
     lv.storage_pool_path = "/var/lib/libvirt/images/vagrant"
   end
 

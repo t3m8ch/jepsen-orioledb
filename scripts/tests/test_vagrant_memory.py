@@ -16,7 +16,7 @@ class VagrantMemoryTests(unittest.TestCase):
         env = dict(os.environ)
         for i in range(1, 6):
             env.pop(f"LAB_N{i}_MEMORY_MIB", None)
-        env.update(LAB_DEBIAN_RELEASE="bookworm", LAB_DEBIAN_VERSION="12",
+        env.update(LAB_DEBIAN_RELEASE="trixie", LAB_DEBIAN_VERSION="13",
                    LAB_APT_SNAPSHOT="unused", LAB_RUNTIME_PACKAGES="unused", **overrides)
         return subprocess.run(["ruby", str(PROBE)], env=env, capture_output=True, text=True)
 

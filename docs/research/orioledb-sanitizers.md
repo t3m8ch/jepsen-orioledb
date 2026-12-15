@@ -117,9 +117,8 @@ tracking off (`Makefile:421–427`).
 ## Jepsen integration
 
 See the [run instructions](../../README.md#check-memory-access-and-undefined-behavior).
-The [build](../../build/build-orioledb.sh) uses the GCC profile. Debian
-12's GCC 12 warns about `lockNo` in `src/tableam/descr.c:386` under ASan.
-The lab keeps `-Wmaybe-uninitialized` as a warning in this mode. The
+The [build](../../build/build-orioledb.sh) uses the GCC profile with
+`-Wall -Werror`, including `-Wmaybe-uninitialized`. The
 [server wrapper](../../build/instrumented-postgres.sh) supplies the same
 runtime options for the build smoke test and every VM start. It redirects
 gcov files to a writable directory separate from the Memcheck logs.
@@ -133,6 +132,12 @@ truncated logs. The [checker](../../jepsen/src/jepsen/orioledb/checker.clj)
 scans the combined log for the first report.
 
 ## Local checks
+
+- GCC 12.2 on Debian 12 reported that `lockNo` might be used uninitialized
+  in `src/tableam/descr.c:386` with UBSan enabled. GCC 14.2 on Debian 13
+  compiled the same preprocessed file with the same sanitizer flags and
+  no warning exemption. The [upstream job](https://github.com/orioledb/orioledb/actions/runs/42602618141/job/129110601426)
+  used GCC 13.3 on Ubuntu 24.04.
 
 - Built the unmodified extension with the flags above using GCC 13.2.1,
   GNU Make 4.4 and PGXS from the lab's cached PostgreSQL 17 artifact.
