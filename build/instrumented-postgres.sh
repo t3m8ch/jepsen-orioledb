@@ -11,8 +11,6 @@ case "${0##*/}" in
     exec "$bin/postgres" "$@"
     ;;
   postgres-valgrind)
-    # The upstream coverage build embeds /work paths unavailable on the guest.
-    export GCOV_PREFIX="$logs/gcov"
     exec valgrind --vgdb=yes --leak-check=no --num-callers=20 \
       --suppressions="$bin/../valgrind.supp" --time-stamp=yes \
       --log-file="$logs/pid-%p.log" --trace-children=yes \
