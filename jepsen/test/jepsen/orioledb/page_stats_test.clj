@@ -160,9 +160,21 @@
     (doseq [type trace/undo-types]
       (let [series (trace/undo-counts buckets type)]
         (is (= (vec reasons) (mapv :title series)))
-        (is (= (repeat 5 {3 2}) (map :counts series)))
-        (is (= (mapv (fn [lo] [[3.5 (double (inc lo)) 3 4 lo (+ lo 2)]]) (range 0 10 2))
+        (is (= (repeat (count reasons) {3 2}) (map :counts series)))
+        (is (= (mapv (fn [lo] [[3.5 (double (inc lo)) 3 4 lo (+ lo 2)]])
+                     (range 0 (* 2 (count reasons)) 2))
                (mapv :data (ps/stacked-counts series))))))))
+
+(deftest forced-undo-eviction-trace-is-parsed-and-counted
+  (let [anchor {:timestamp "2026-11-12T12:00:00Z" :elapsed 10}
+        line (log-line "01.250"
+                       "orioledb_trace event=undo_ring_evict undo_type=page reason=forced from=30 to=54 bytes=24")
+        event (trace/parse-event line "n1" anchor)
+        buckets (trace/record-event {} [10 12] event)
+        forced (some #(when (= "forced" (:title %)) %) (trace/undo-counts buckets "page"))]
+    (is (= ["undo_ring_evict" "page" "forced" 30 54 24 11.25]
+           ((juxt :event :undo_type :reason :from :to :bytes :elapsed) event)))
+    (is (= {11 1} (:counts forced)))))
 
 (deftest only-whole-seconds-with-log-coverage-have-a-zero-baseline
   (is (= [2 3] (trace/complete-seconds {:coverage [[0.1 4.8] [1.1 4.5]]})))

@@ -51,7 +51,7 @@
             "/usr/bin/setsid" "/bin/bash" script-file
             (:page-stats-interval test)
             (double (util/nanos->secs (util/relative-time-nanos)))
-            "/opt/jepsen/pgsql/bin/psql" (:postgres-port test 5432) log-file
+            "/opt/jepsen/pgsql/bin/psql" (or (:postgres-port test) 5432) log-file
             (when (trace-enabled? test) ["undo"])))))
 
 (defn wrap-nemesis [delegate]

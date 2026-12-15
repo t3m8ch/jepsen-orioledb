@@ -162,9 +162,9 @@ starts it only on n1 during a test and removes it (including the client) at
 teardown; provisioning alone does not start a database. The command reports
 missing clients and unavailable databases with guidance.
 
-The host test holds the lab lock, so open a separate SSH session using Vagrant's
-connection settings before starting it; `vm:ssh` waits for the test to finish.
-For VMs provisioned before this command was added, run `mise run vm:provision`.
+`mise run vm:ssh -- n1` does not take the lab lock, so you can connect while a
+host test is running. For VMs provisioned before this command was added, run
+`mise run vm:provision`.
 
 ### Restore VMs without recreating them
 
@@ -291,7 +291,7 @@ for `SELECT 1` before reporting it ready. `kill` sends SIGKILL to the test
 PostgreSQL cgroup, including its backends. It does not simulate VM power loss or
 clear the LazyFS cache unless `--lose-unfsynced-writes` is set.
 
-With the `append` workload, `--hold-snapshot` holds a read-only,
+With the `append` or `rw` workload, `--hold-snapshot` holds a read-only,
 repeatable-read transaction on `txn0`. Combine it with `--nemesis kill` to
 exercise snapshot recovery after a restart. A separate worker checks it at startup,
 after PostgreSQL reports ready, and every two seconds. A check keeps a live
