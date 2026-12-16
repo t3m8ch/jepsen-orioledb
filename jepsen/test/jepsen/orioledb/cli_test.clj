@@ -182,6 +182,14 @@
             (is (= 2 @run-count)))))
       (finally (doseq [file (reverse (file-seq dir))] (io/delete-file file))))))
 
+(deftest repeatable-read-defaults-expected-model-to-snapshot-isolation
+  (let [model #(get-in (cli/opt-fn (tools-cli/parse-opts % cli/cli-opts))
+                       [:options :expected-consistency-model])]
+    (is (= :read-committed (model [])))
+    (is (= :snapshot-isolation (model ["--isolation" "repeatable-read"])))
+    (is (= :repeatable-read
+           (model ["--isolation" "repeatable-read" "--expected-consistency-model" "repeatable-read"])))))
+
 (deftest lose-unfsynced-writes-requires-lazyfs-and-kill
   (doseq [[args valid?] [[[] true]
                          [["--lose-unfsynced-writes"] false]

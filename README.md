@@ -283,7 +283,8 @@ that page eviction occurred; verify eviction when interpreting the run.
 Arguments after `--` are passed to Jepsen. Upstream SQL workloads are available,
 for example `--workload append`, `rw`, `internal`, `internal-sim`, and `default-value`.
 The isolation level and expected model are set using the standard `--isolation` and
-`--expected-consistency-model` options. Available faults are `kill` and `pause`.
+`--expected-consistency-model` options. With `--isolation repeatable-read`, the
+expected model defaults to `snapshot-isolation` unless set explicitly. Available faults are `kill` and `pause`.
 Use a comma-separated list to combine them, or `none` to run without faults. After injecting faults, the generator clears them and resumes the workload
 to verify recovery. The guest needs systemd and cgroup v2 with `cgroup.kill`.
 Jepsen runs PostgreSQL in a transient service without automatic restart and waits

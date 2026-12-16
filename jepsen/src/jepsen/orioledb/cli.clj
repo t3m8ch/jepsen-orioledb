@@ -229,7 +229,11 @@
      :validate [pos? "Must be positive"]]]))
 
 (defn opt-fn [parsed]
-  (let [{:keys [lose-unfsynced-writes lazyfs nemesis force-eviction eviction-interval engine]} (:options parsed)]
+  (let [{:keys [lose-unfsynced-writes lazyfs nemesis force-eviction eviction-interval engine
+                isolation expected-consistency-model]} (:options parsed)
+        parsed (cond-> parsed
+                 (and (= :repeatable-read isolation) (nil? expected-consistency-model))
+                 (assoc-in [:options :expected-consistency-model] :snapshot-isolation))]
     (cond-> (sql/opt-fn parsed)
       (and (seq force-eviction) (= :postgres engine))
       (update :errors (fnil conj []) "--force-eviction requires --engine orioledb")
