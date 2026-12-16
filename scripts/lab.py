@@ -27,8 +27,10 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX)
             # Keep the descriptor through exec and the entire Jepsen process lifetime.
             os.set_inheritable(lock.fileno(), True)
-        (state / "vagrant").mkdir(mode=0o700, exist_ok=True)
-        os.environ["VAGRANT_DOTFILE_PATH"] = str(state / "vagrant")
+        # Keep the shared lock, but never reuse Debian 12 VM IDs or baselines.
+        vagrant = state / "debian-13" / "vagrant"
+        vagrant.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.environ["VAGRANT_DOTFILE_PATH"] = str(vagrant)
         os.chdir(ROOT / "infra" if command[0] == "vagrant" else ROOT)
         os.execvp(command[0], command)
 

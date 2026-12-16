@@ -1,6 +1,6 @@
 # OrioleDB + Jepsen: Local Testbed
 
-Five Debian 12 VMs running under libvirt/KVM, PostgreSQL 17 + OrioleDB built in
+Five Debian 13 VMs running under libvirt/KVM, PostgreSQL 17 + OrioleDB built in
 rootless Podman, and Jepsen running on the controlling Linux host. Jepsen currently uses
 **only n1**. There is no replication, failover, or topology selection.
 PostgreSQL runs directly in the VM, without a container.
@@ -32,15 +32,22 @@ management interface and an isolated test network; synced folders are disabled.
 
 ## Shared Local Lab
 
-All checkouts and Git worktrees for the same user share **one set of five VMs**.
+All Debian 13 checkouts and Git worktrees for the same user share **one set of five VMs**.
 Mise tasks use `${XDG_STATE_HOME:-$HOME/.local/state}/jepsen-orioledb/` for:
 
-- `vagrant/`: Vagrant machine identities and SSH keys;
+- `debian-13/vagrant/`: Vagrant machine identities and SSH keys;
+- `debian-13/baseline.json`: identities of the VMs in the saved baseline;
 - `lab.lock`: an exclusive lock held for the full command, including the entire Jepsen test.
 
 These are local runtime files, never committed to Git. VM disks remain in the system
 libvirt storage pool. Build exports and test results stay in the invoking checkout.
 Use the same `XDG_STATE_HOME` in all agent sessions; changing it selects separate state.
+
+When switching from Debian 12, halt the old VMs from a Debian 12 checkout
+first. Both labs use the same test IPs. Run `mise run vm:up -- n1` from this
+checkout to provision a new Debian 13 node. The old domains, disks, SSH keys
+and baseline stay separate. Create a new baseline after provisioning all
+five Debian 13 VMs if you use `vm:reset`.
 
 VM operations (including status, except `vm:ssh`), builds, cache verification/pruning,
 and tests wait for this shared lock. `lab:run` holds it continuously from the build
@@ -122,7 +129,7 @@ provisioned on first boot.
 Check the libvirt allocation and what the guest sees:
 
 ```sh
-LC_ALL=C virsh -c qemu:///system dominfo jepsen-orioledbn1 | grep 'Max memory'
+LC_ALL=C virsh -c qemu:///system dominfo jepsen-orioledb-d13-n1 | grep 'Max memory'
 mise exec -- python3 scripts/lab.py --no-lock vagrant ssh n1 -c 'grep ^MemTotal: /proc/meminfo'
 ```
 
@@ -230,6 +237,33 @@ PostgreSQL build (with OrioleDB patches); `postgres` runs without preloading or
 creating the OrioleDB extension and uses standard `heap` tables. All workloads,
 isolation options, and faults work with either engine. The selected engine is
 saved as `:engine` in the test metadata and prefixes the test name in `jepsen/store/`.
+
+### Check memory access and undefined behavior
+
+`--instrumentation` defaults to `none`. Select one mode per run.
+
+```sh
+mise run test:run -- --instrumentation sanitize --time-limit 30 --concurrency 4 --rate 10
+mise run test:run -- --instrumentation valgrind --time-limit 30 --concurrency 2 --rate 5
+```
+
+- `sanitize` builds the OrioleDB extension with ASan and UBSan. It requires
+  `--engine orioledb`, the default engine.
+- `valgrind` enables PostgreSQL's memory context annotations and runs the
+  server under Memcheck with OrioleDB's suppressions. Both engines work.
+  Allow for higher RAM usage and lower throughput. SQL readiness gets 300
+  seconds and the final recovery window with faults gets 60 seconds.
+  JDBC timeouts, concurrency and request rate stay unchanged.
+
+Both modes use the [upstream settings](docs/research/orioledb-sanitizers.md)
+with leak detection off. VM provisioning installs the required packages.
+
+The build smoke test and every VM restart use the selected mode.
+Check `build-info.json` for the mode and package versions. Jepsen collects
+the per-process reports in the node's `instrumentation.log`. An empty log
+is normal with sanitizers. The `:instrumentation` checker reports the first
+finding even if the workload passes. It scans Memcheck messages because
+`SIGKILL` can prevent the final error summary from being written.
 
 ### Run on LazyFS
 

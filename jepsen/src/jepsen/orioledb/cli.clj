@@ -56,23 +56,26 @@
       (throw (ex-info "Cannot read build-info.json inside artifact" {:artifact artifact :error err})))
     (json/parse-string out true)))
 
-(defn- verify-patch! [artifact metadata-key expected feature build-flag]
+(defn- verify-build! [artifact metadata-key expected feature build-flag]
   (let [facts (io/file artifact "build-info.json")
         actual (when (.isFile facts)
                  (metadata-key (json/parse-string (slurp facts) true)))
         embedded (when (= expected actual)
                    (metadata-key (read-archive-build-info artifact)))]
     (when-not (= expected actual embedded)
-      (throw (ex-info (str feature " requires an artifact with the current patches; rebuild with " build-flag)
+      (throw (ex-info (str feature " requires an artifact built with " build-flag)
                       {:expected expected :actual actual :embedded embedded :artifact artifact})))))
 
-(defn verify-run-artifact! [{:keys [trace-evictions force-eviction engine]}]
+(defn verify-run-artifact! [{:keys [trace-evictions force-eviction engine instrumentation]}]
+  (when (#{:sanitize :valgrind} instrumentation)
+    (verify-build! (required-env "LAB_ARTIFACT") :instrumentation (name instrumentation)
+                   "Instrumentation" (str "--instrumentation " (name instrumentation))))
   (when-not (= :postgres engine)
     (when trace-evictions
-      (verify-patch! (required-env "LAB_ARTIFACT") :eviction_trace_patch_sha256
+      (verify-build! (required-env "LAB_ARTIFACT") :eviction_trace_patch_sha256
                      (trace-patches-sha256) "OrioleDB eviction tracing" "--trace-evictions"))
     (when (some #{:undo} force-eviction)
-      (verify-patch! (required-env "LAB_ARTIFACT") :force_undo_eviction_patch_sha256
+      (verify-build! (required-env "LAB_ARTIFACT") :force_undo_eviction_patch_sha256
                      (force-undo-patch-sha256) "Forced undo eviction" "--force-undo-eviction"))))
 
 (defn open [test _node]
@@ -104,7 +107,8 @@
 
 (defn- test-checker [workload fault-pkg]
   (checker/compose
-   {:page-stats (page-stats/plot-checker)
+   {:instrumentation (orioledb-checker/instrumentation-checker)
+    :page-stats (page-stats/plot-checker)
     :lose-unfsynced-writes (orioledb-checker/lose-unfsynced-writes-checker)
     :stats (checker/stats)
     :exceptions (checker/unhandled-exceptions)
@@ -147,7 +151,9 @@
         traffic (if (or hold-snapshot (seq force-eviction))
                   (with-control-workers traffic fault-gen opts)
                   (update traffic :generator #(gen/any (gen/clients %) fault-gen)))
-        recovery-time (if (seq nemesis) 10 0)]
+        recovery-time (cond (empty? nemesis) 0
+                            (= :valgrind (:instrumentation opts)) 60
+                            :else 10)]
     (-> traffic
         (assoc :nemesis (cond-> (:nemesis fault-pkg)
                           (page-stats/enabled? opts) page-stats/wrap-nemesis))
@@ -188,6 +194,9 @@
    [[nil "--engine ENGINE" "Storage engine: postgres or orioledb"
      :default :orioledb :parse-fn keyword
      :validate [#{:postgres :orioledb} "Supported engines: postgres and orioledb"]]
+    [nil "--instrumentation MODE" "Run with ASan + UBSan or Valgrind Memcheck"
+     :default :none :parse-fn keyword
+     :validate [#{:none :sanitize :valgrind} "Choose none, sanitize or valgrind"]]
     ["-i" "--isolation LEVEL" "Transaction isolation level"
      :default :read-committed :parse-fn keyword
      :validate [#{:read-committed :repeatable-read}
@@ -230,11 +239,14 @@
 
 (defn opt-fn [parsed]
   (let [{:keys [lose-unfsynced-writes lazyfs nemesis force-eviction eviction-interval engine
-                isolation expected-consistency-model]} (:options parsed)
+                instrumentation isolation expected-consistency-model]} (:options parsed)
         parsed (cond-> parsed
                  (and (= :repeatable-read isolation) (nil? expected-consistency-model))
                  (assoc-in [:options :expected-consistency-model] :snapshot-isolation))]
     (cond-> (sql/opt-fn parsed)
+      (and (= :sanitize instrumentation) (= :postgres engine))
+      (update :errors (fnil conj []) "--instrumentation sanitize requires --engine orioledb")
+
       (and (seq force-eviction) (= :postgres engine))
       (update :errors (fnil conj []) "--force-eviction requires --engine orioledb")
 

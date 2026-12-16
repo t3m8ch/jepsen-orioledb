@@ -28,6 +28,7 @@ class SharedLabTests(unittest.TestCase):
             shutil.copyfile(SCRIPT, checkout / "scripts/lab.py")
         self.env = dict(os.environ, XDG_STATE_HOME=str(self.base / "state"))
         self.state = self.base / "state/jepsen-orioledb"
+        self.vagrant = self.state / "debian-13/vagrant"
 
     def run_lab(self, checkout, *args, **kwargs):
         return subprocess.run([sys.executable, str(checkout / "scripts/lab.py"), *args],
@@ -37,8 +38,8 @@ class SharedLabTests(unittest.TestCase):
         result = self.run_lab(self.repo, sys.executable, "-c",
                               "import os; print(os.environ['VAGRANT_DOTFILE_PATH'])")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), str(self.state / "vagrant"))
-        (self.state / "vagrant/shared-data").write_text("existing state")
+        self.assertEqual(result.stdout.strip(), str(self.vagrant))
+        (self.vagrant / "shared-data").write_text("existing state")
         result = self.run_lab(self.other, sys.executable, "-c",
                               "import os,pathlib; print((pathlib.Path(os.environ['VAGRANT_DOTFILE_PATH']) / 'shared-data').read_text())")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -75,7 +76,7 @@ class SharedLabTests(unittest.TestCase):
         self.env.pop("XDG_STATE_HOME")
         self.env["HOME"] = str(self.base / "home")
         self.assertEqual(self.run_lab(self.repo, "true").returncode, 0)
-        self.assertTrue((self.base / "home/.local/state/jepsen-orioledb/vagrant").is_dir())
+        self.assertTrue((self.base / "home/.local/state/jepsen-orioledb/debian-13/vagrant").is_dir())
         self.env["XDG_STATE_HOME"] = "relative"
         self.assertNotEqual(self.run_lab(self.repo, "true").returncode, 0)
 
@@ -110,7 +111,7 @@ class SharedLabTests(unittest.TestCase):
                 line = shell.stdout.readline()
                 self.assertTrue(line, "vm:ssh exited before starting the shell")
                 self.assertEqual(json.loads(line), [
-                    ["ssh", "n3"], str(self.other / "infra"), str(self.state / "vagrant")])
+                    ["ssh", "n3"], str(self.other / "infra"), str(self.vagrant)])
                 self.assertIsNone(shell.poll())
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 # A new operation can take the lock while the shell stays open.

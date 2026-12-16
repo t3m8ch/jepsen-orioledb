@@ -202,6 +202,22 @@
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot restart"
                             (jdb/start! database {} "n1"))))))
 
+(deftest server-command-follows-instrumentation-on-each-start
+  (doseq [[mode executable] [[:none "postgres"] [:sanitize "postgres-sanitize"]
+                             [:valgrind "postgres-valgrind"]]]
+    (let [starts (atom [])]
+      (with-redefs [c/exec (fn [cmd & args]
+                             (when (= :systemd-run cmd)
+                               (swap! starts conj (first (take-last 3 args)))))
+                    db/await-sql! (constantly nil)]
+        (dotimes [_ 2] (db/start! {:instrumentation mode}))
+        (is (= (repeat 2 (db/binary executable)) @starts))))))
+
+(deftest mismatched-instrumentation-rejected-before-upload
+  (with-redefs [slurp (constantly "{\"instrumentation\":\"valgrind\"}")]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"instrumentation"
+                          (db/install! {:artifact "." :instrumentation :none})))))
+
 (deftest readiness-retries-a-transient-jdbc-failure
   (let [test {:data-host "guest"}
         probes (atom [])]
