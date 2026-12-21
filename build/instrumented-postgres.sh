@@ -7,8 +7,8 @@ logs=${LAB_DIAGNOSTICS_DIR:-/var/log/jepsen/instrumentation}
 case "${0##*/}" in
   postgres-sanitize)
     export UBSAN_OPTIONS="log_path=$logs/ubsan.log"
-    export ASAN_OPTIONS="verify_asan_link_order=0:detect_stack_use_after_return=0:detect_leaks=0:abort_on_error=1:disable_coredump=0:strict_string_checks=1:check_initialization_order=1:strict_init_order=1:detect_odr_violation=0:log_path=$logs/asan.log:max_uar_stack_size_log=25"
-    exec "$bin/postgres" "$@"
+    export ASAN_OPTIONS="detect_stack_use_after_return=0:detect_leaks=0:abort_on_error=1:disable_coredump=0:strict_string_checks=1:check_initialization_order=1:strict_init_order=1:detect_odr_violation=0:log_path=$logs/asan.log:max_uar_stack_size_log=25"
+    LD_PRELOAD=libasan.so.8 exec "$bin/postgres" "$@"
     ;;
   postgres-valgrind)
     exec valgrind --vgdb=yes --leak-check=no --num-callers=20 \
