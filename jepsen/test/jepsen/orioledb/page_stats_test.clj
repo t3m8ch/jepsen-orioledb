@@ -1,7 +1,8 @@
 (ns jepsen.orioledb.page-stats-test
   (:require [cheshire.core :as json]
             [clojure.java.io :as io]
-            [clojure.test :refer [deftest is]]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
             [jepsen.checker.perf :as perf]
             [jepsen.control :as c]
@@ -152,6 +153,59 @@
     (is (= [nil {11 1}] (mapv :counts (trace/pool-counts buckets "free_tree"))))
     (is (= [nil nil] (mapv :counts (trace/pool-counts buckets "catalog"))))))
 
+(def forced-undo-events
+  [["2026-12-21 11:12:24.368 UTC [65982] DEBUG:  orioledb_trace event=undo_ring_evict undo_type=row reason=forced from=67976 to=330528 bytes=262552"
+    {:event "undo_ring_evict" :undo_type "row" :reason "forced" :from 67976 :to 330528 :bytes 262552}]
+   ["2026-12-21 11:12:44.370 UTC [66188] DEBUG:  orioledb_trace event=undo_ring_evict undo_type=page reason=forced from=0 to=24640 bytes=24640"
+    {:event "undo_ring_evict" :undo_type "page" :reason "forced" :from 0 :to 24640 :bytes 24640}]])
+
+(deftest parses-forced-and-existing-undo-reasons
+  (doseq [[line expected] forced-undo-events
+          reason (cons "forced" ["bgwriter" "checkpoint_pressure" "backend_opportunistic"
+                                 "backend_reserve" "inplace_rewrite"])]
+    (let [expected (assoc expected :reason reason)
+          line (str/replace line "reason=forced" (str "reason=" reason))]
+      (is (= expected (select-keys (trace/parse-event line "n1" nil) (keys expected)))))))
+
+(deftest exports-and-plots-forced-undo-evictions
+  (let [dir (.toFile (Files/createTempDirectory "forced-undo-test" (make-array java.nio.file.attribute.FileAttribute 0)))
+        path (fn [_ & parts] (apply io/file dir parts))
+        test {:engine :orioledb :page-stats-interval 1 :trace-evictions true :nodes ["n1"]}
+        log (path test "n1" "postgresql.log")
+        samples (path test "n1" "page-stats.jsonl")
+        plot-panel ps/plot-panel]
+    (try
+      (io/make-parents log)
+      (spit log (apply str (map #(str (first %) "\n") forced-undo-events)))
+      (doseq [occupancy? [false true]
+              end [21.0 20.5]]
+        (testing (str {:occupancy? occupancy? :sample-end end})
+          (let [anchor (cond-> {:elapsed 0.0 :timestamp "2026-12-21T11:12:24Z" :available true}
+                         occupancy? (assoc :undo [{:undo_type "row" :capacity_bytes 8
+                                                   :last_used_location "5" :written_location "1"}]))
+                rate-panels (atom [])]
+            (spit samples (str (json/generate-string anchor) "\n"
+                               (json/generate-string {:elapsed end :available true}) "\n"))
+            (with-redefs [store/path path store/path! path
+                          ps/plot-panel (fn [series]
+                                          (when-let [bars (seq (filter #(= 'boxxyerror (:with %)) series))]
+                                            (swap! rate-panels conj bars))
+                                          (plot-panel series))]
+              (ps/plot! test))
+            (is (= (mapv second forced-undo-events)
+                   (mapv (fn [event] (select-keys event [:event :undo_type :reason :from :to :bytes]))
+                         (ps/read-samples (path test "evictions.jsonl")))))
+            (is (= (if occupancy? 1100 630)
+                   (.getHeight (javax.imageio.ImageIO/read (path test "undo-evictions.png")))))
+            ;; Inspect the titled rectangles passed to gnuplot, not just the PNG file.
+            (is (= 3 (count @rate-panels)))
+            (doseq [[panel expected] (map vector @rate-panels
+                                          [[[0.5 0.5 0 1 0 1]]
+                                           (if (= end 21.0) [[20.5 0.5 20 21 0 1]] [])
+                                           []])]
+              (is (= [expected] (mapv :data (filter #(= "forced" (:title %)) panel))))))))
+      (finally (doseq [file (reverse (file-seq dir))] (io/delete-file file))))))
+
 (deftest undo-counts-stack-by-type-and-reason
   (let [reasons (map first trace/undo-styles)
         events (for [type trace/undo-types reason reasons elapsed [3.25 3.75]]
@@ -160,8 +214,8 @@
     (doseq [type trace/undo-types]
       (let [series (trace/undo-counts buckets type)]
         (is (= (vec reasons) (mapv :title series)))
-        (is (= (repeat 5 {3 2}) (map :counts series)))
-        (is (= (mapv (fn [lo] [[3.5 (double (inc lo)) 3 4 lo (+ lo 2)]]) (range 0 10 2))
+        (is (= (repeat (count reasons) {3 2}) (map :counts series)))
+        (is (= (mapv (fn [lo] [[3.5 (double (inc lo)) 3 4 lo (+ lo 2)]]) (range 0 (* 2 (count reasons)) 2))
                (mapv :data (ps/stacked-counts series))))))))
 
 (deftest only-whole-seconds-with-log-coverage-have-a-zero-baseline
