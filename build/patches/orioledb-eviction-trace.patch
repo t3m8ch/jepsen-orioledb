@@ -96,7 +96,7 @@ diff --git a/src/transam/undo.c b/src/transam/undo.c
 +						   true, "backend_opportunistic");
  }
  
- bool
+ static Size
 @@ -2180,7 +2186,7 @@
  	 * exclusive acquisition behind it.
  	 */
