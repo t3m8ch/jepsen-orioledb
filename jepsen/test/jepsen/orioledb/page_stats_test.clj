@@ -209,3 +209,79 @@
         (ps/start! (assoc opts :page-stats-interval 1)))
       (is (= args (when @started (vec (drop-while #(not= "undo" %) @started)))))
       (is (= (some? args) (some? @started))))))
+
+(defn toast-row [relation relation-bytes table-bytes]
+  {:relation relation :relation_bytes relation-bytes :table_bytes table-bytes})
+
+(deftest toast-series-computes-total-per-relation-and-gaps
+  (let [samples [{:elapsed 0.0 :available true :toast []}
+                 {:elapsed 1.0 :available true
+                  :toast [(toast-row "txn0" 8192 16384)
+                          (toast-row "txn1" 8192 24576)]}
+                 {:elapsed 2.0 :available false :toast []}
+                 {:elapsed 3.0 :available true :pools []}
+                 ;; Skewed read where table_bytes < relation_bytes becomes a gap for that table and total.
+                 {:elapsed 4.0 :available true
+                  :toast [(toast-row "txn0" 16384 8192)
+                          (toast-row "txn1" 8192 32768)]}
+                 {:elapsed 5.0 :available true
+                  :toast [(toast-row "txn0" 8192 32768)]}]
+        result (ps/toast-series samples)
+        by-title (into {} (map (juxt :title :data) result))]
+    (is (= ["total" "txn0" "txn1"] (mapv :title result)))
+    (is (= [0.0 0.0] (nth (by-title "total") 0)))
+    (is (= [1.0 24.0] (nth (by-title "total") 1)))
+    (is (Double/isNaN (second (nth (by-title "total") 2))))
+    (is (Double/isNaN (second (nth (by-title "total") 3))))
+    (is (Double/isNaN (second (nth (by-title "total") 4))))
+    (is (= [5.0 24.0] (nth (by-title "total") 5)))
+    (is (Double/isNaN (second (nth (by-title "txn0") 0))))
+    (is (= [1.0 8.0] (nth (by-title "txn0") 1)))
+    (is (Double/isNaN (second (nth (by-title "txn0") 4))))
+    (is (= [5.0 24.0] (nth (by-title "txn0") 5)))
+    (is (= [4.0 24.0] (nth (by-title "txn1") 4)))
+    (is (Double/isNaN (second (nth (by-title "txn1") 5)))))
+  (is (empty? (ps/toast-series [{:elapsed 0.0 :available true :pools []}
+                                {:elapsed 1.0 :available true :toast []}
+                                {:elapsed 2.0 :available true
+                                 :toast [(toast-row "txn0" 16384 8192)]}]))))
+
+(deftest toast-series-caps-plotted-relations-by-peak-size
+  (let [rows (mapv (fn [i]
+                     (toast-row (format "t%02d" i) 8192 (+ 8192 (* (inc i) 8192))))
+                   (range 12))
+        result (ps/toast-series [{:elapsed 1.0 :available true :toast rows}])]
+    (is (= (inc ps/max-toast-relations) (count result)))
+    (is (= (into ["total"] (map #(format "t%02d" %) (range 4 12)))
+           (mapv :title result)))))
+
+(deftest renders-toast-stats-png-only-when-toast-samples-exist
+  (let [dir (.toFile (Files/createTempDirectory "toast-stats-test" (make-array java.nio.file.attribute.FileAttribute 0)))
+        path (fn [_ & parts] (apply io/file dir parts))
+        test {:engine :orioledb :page-stats-interval 1 :nodes ["n1"]}
+        log-file (path test "n1" "page-stats.jsonl")
+        png (path test "toast-stats.png")]
+    (try
+      (io/make-parents log-file)
+      ;; Without :toast measurements, no toast-stats.png is created.
+      (spit log-file
+            (apply str (map #(str (json/generate-string %) "\n") snapshots)))
+      (with-redefs [store/path path store/path! path]
+        (is (= {:valid? true} (checker/check (ps/plot-checker) test [] {})))
+        (is (not (.exists png)))
+        ;; With :toast measurements, toast-stats.png is rendered as a valid PNG.
+        (spit log-file
+              (str (json/generate-string
+                    {:elapsed 0.0 :available true
+                     :pools [{:pool_name "main" :busy_pages 20 :dirty_pages 5 :all_pages 100}]
+                     :toast [(toast-row "txn0" 8192 16384) (toast-row "txn1" 8192 16384)]}) "\n"
+                   (json/generate-string
+                    {:elapsed 1.0 :available false :pools [] :toast []}) "\n"
+                   (json/generate-string
+                    {:elapsed 2.0 :available true
+                     :pools [{:pool_name "main" :busy_pages 30 :dirty_pages 10 :all_pages 100}]
+                     :toast [(toast-row "txn0" 8192 32768) (toast-row "txn1" 8192 24576)]}) "\n"))
+        (is (= {:valid? true} (checker/check (ps/plot-checker) test [] {})))
+        (is (> (.length png) 1000))
+        (is (= "PNG" (subs (slurp png :encoding "ISO-8859-1") 1 4))))
+      (finally (doseq [file (reverse (file-seq dir))] (io/delete-file file))))))

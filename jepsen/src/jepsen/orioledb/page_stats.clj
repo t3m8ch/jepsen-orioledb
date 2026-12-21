@@ -72,6 +72,63 @@
 
 (def pools [["main" "main"] ["free_tree" "free-tree"] ["catalog" "catalog"]])
 (def metrics [:busy_pages :dirty_pages :all_pages])
+(def max-toast-relations 8)
+
+(defn- toast-bytes [{:keys [relation_bytes table_bytes]}]
+  (when (and (integer? relation_bytes)
+             (integer? table_bytes)
+             (<= 0 relation_bytes table_bytes))
+    (- table_bytes relation_bytes)))
+
+(defn- bytes->kib [n]
+  (/ (double n) 1024.0))
+
+(defn- sample-toast [{:keys [available toast]}]
+  (when (and available (sequential? toast))
+    (reduce (fn [acc {:keys [relation] :as entry}]
+              (if-let [bytes (and (string? relation) (toast-bytes entry))]
+                (assoc-in acc [:by-relation relation] bytes)
+                (assoc acc :skewed? true)))
+            {:by-relation {} :skewed? false}
+            toast)))
+
+(defn toast-relations [samples]
+  (let [peaks (reduce (fn [peaks sample]
+                        (if-let [{:keys [by-relation]} (sample-toast sample)]
+                          (reduce-kv (fn [m rel bytes]
+                                       (update m rel (fnil max 0) bytes))
+                                     peaks by-relation)
+                          peaks))
+                      {} samples)]
+    (->> peaks
+         (sort-by (fn [[rel peak]] [(- peak) rel]))
+         (take max-toast-relations)
+         (map first)
+         sort
+         vec)))
+
+(defn toast-series [samples]
+  (let [relations (toast-relations samples)]
+    (if (empty? relations)
+      []
+      (let [parsed (mapv (fn [sample] [(:elapsed sample) (sample-toast sample)]) samples)
+            total {:title "total" :with 'linespoints
+                   :data (mapv (fn [[elapsed toast]]
+                                 [elapsed
+                                  (if (and toast (not (:skewed? toast)))
+                                    (bytes->kib (reduce + 0 (vals (:by-relation toast))))
+                                    Double/NaN)])
+                               parsed)}
+            per-relation (mapv (fn [rel]
+                                 {:title rel :with 'linespoints
+                                  :data (mapv (fn [[elapsed toast]]
+                                                [elapsed
+                                                 (if-let [bytes (get-in toast [:by-relation rel])]
+                                                   (bytes->kib bytes)
+                                                   Double/NaN)])
+                                              parsed)})
+                               relations)]
+        (into [total] per-relation)))))
 
 (defn series [samples pool]
   (mapv (fn [metric]
@@ -273,6 +330,18 @@
       (plot-undo-occupancy! test (mapv undo-occupancy-panel eviction-trace/undo-types percentages) buckets xrange)
       (plot-legacy-undo! test buckets xrange))))
 
+(defn plot-toast! [test samples xrange]
+  (let [data (toast-series samples)]
+    (when (seq data)
+      (perf/plot! {:preamble (into (output-commands test "toast-stats.png" (g/list 1000 500))
+                                   [[:set :key :outside :right]
+                                    [:set :xrange (apply g/range xrange)]
+                                    [:set :yrange (g/range 0 '*)]
+                                    [:set :xlabel "Elapsed time (s)"]
+                                    [:set :ylabel "Index toast leaf size (KiB)"]
+                                    [:set :title "OrioleDB Index toast size"]])
+                   :series data}))))
+
 (defn plot! [test]
   (let [samples-by-node (mapv (fn [node]
                                 [(name node) (read-samples (store/path test (name node) "page-stats.jsonl"))])
@@ -297,6 +366,7 @@
                                         [:set :ylabel "Pages"]
                                         [:set :title title]])
                        :series data})))
+      (plot-toast! test samples xrange)
       (when trace? (plot-undo! test samples buckets xrange)))))
 
 (defn plot-checker []

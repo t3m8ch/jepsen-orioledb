@@ -551,6 +551,18 @@ plotting errors are reported under `:page-stats` without changing the workload's
 validity verdict. These are occupancy snapshots, not cumulative write or eviction
 counters; falling occupancy alone does not establish eviction activity.
 
+Each successful sample in `page-stats.jsonl` also includes a `toast` array for
+public OrioleDB tables (`relation`, `relation_bytes` from `pg_relation_size`,
+and `table_bytes` from `pg_table_size`). In OrioleDB, `pg_table_size` sums the
+primary B-tree and internal `Index toast` leaf pages while excluding secondary
+indexes, so `table_bytes − relation_bytes` measures `Index toast` leaf size in
+bytes (standard `pg_toast.*` relations remain empty). When at least one table
+reports a valid measurement, the run renders `toast-stats.png` at the store root
+in KiB against elapsed seconds, plotting `total` plus up to 8 individual tables
+(the top 8 by peak `Index toast` size when more tables exist). Unavailable
+samples, missing tables, and transient negative differences from independent
+size reads leave gaps rather than fabricated zeros.
+
 Use `--trace-evictions` to build OrioleDB with the tracked eviction-trace and
 undo-buffer-stats patches and enable DEBUG1 logging from startup. The runner selects the build before launching
 Jepsen. This reuses the PostgreSQL build and patches only the pinned OrioleDB
@@ -568,10 +580,11 @@ show outcomes from the shared-pool clock sweep:
 
 With tracing enabled, `page-stats.jsonl` also has an `undo` array on each
 successful sample. It records the per-type capacity in bytes and the exact
-`last_used_location` and `written_location` as decimal strings. Both undo and
+`last_used_location` and `written_location` as decimal strings. Undo, TOAST, and
 B-tree data use the same sample timestamp and interval. If the combined query
-fails, the collector tries the B-tree sampler alone. Plain OrioleDB samples only
-B-tree pools. The patched SQL function is installed when Jepsen creates the
+fails with a SQL error, the collector falls back to B-tree pools plus TOAST, and
+then to B-tree pools alone. Plain OrioleDB samples B-tree pools and TOAST sizes.
+The patched SQL function is installed when Jepsen creates the
 extension in its fresh test cluster; installing new binaries alone into a
 pre-existing extension does not add it.
 
