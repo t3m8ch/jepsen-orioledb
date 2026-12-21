@@ -35,7 +35,8 @@ sample() {
     --host=127.0.0.1 --port="$port" --username=postgres --dbname=postgres \
     --set=ON_ERROR_STOP=1 --command="$1" 2>/dev/null
 }
-unreachable_rc() {
+server_unreachable() {
+  # 2: psql connection failed; 124/137: timeout expired / killed.
   [[ $1 -eq 2 || $1 -eq 124 || $1 -eq 137 ]]
 }
 emit_object() {
@@ -44,39 +45,31 @@ emit_object() {
   # Unwrap the SQL JSON object to keep the existing top-level pools field.
   printf '{"timestamp":"%s","elapsed":%s,"available":true,%s}\n' "$timestamp" "$elapsed" "${data:1:-1}" >> "$log"
 }
+emit_pools() {
+  local pools=${1//$'\n'/ }
+  [[ $pools == \[*\] ]] || return 1
+  # A missing or failing undo/toast query must not discard usable B-tree data.
+  printf '{"timestamp":"%s","elapsed":%s,"available":true,"pools":%s}\n' "$timestamp" "$elapsed" "$pools" >> "$log"
+}
+collect_sample() {
+  local query data
+  for query in "$undo_query" "$toast_query"; do
+    [[ -n $query ]] || continue
+    if data=$(sample "$query"); then
+      emit_object "$data" && return 0
+    elif server_unreachable $?; then
+      return 1
+    fi
+  done
+  data=$(sample "$pools_query") && emit_pools "$data"
+}
 read -r initial_uptime _ < /proc/uptime
 trap 'exit 0' TERM INT
 while true; do
   read -r uptime _ < /proc/uptime
   elapsed=$(awk -v now="$uptime" -v start="$initial_uptime" -v initial="$initial_elapsed" 'BEGIN {printf "%.6f", initial + now - start}')
   timestamp=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
-  emitted=0
-  rc=0
-  if [[ -n $undo_query ]]; then
-    if data=$(sample "$undo_query"); then
-      emit_object "$data" && emitted=1
-    else
-      rc=$?
-    fi
-  fi
-  if [[ $emitted -eq 0 ]] && ! unreachable_rc "$rc"; then
-    if data=$(sample "$toast_query"); then
-      emit_object "$data" && emitted=1
-    else
-      rc=$?
-    fi
-  fi
-  if [[ $emitted -eq 0 ]] && ! unreachable_rc "$rc"; then
-    if pools=$(sample "$pools_query"); then
-      pools=${pools//$'\n'/ }
-      if [[ $pools == \[*\] ]]; then
-        # A missing or failing undo/toast query must not discard usable B-tree data.
-        printf '{"timestamp":"%s","elapsed":%s,"available":true,"pools":%s}\n' "$timestamp" "$elapsed" "$pools" >> "$log"
-        emitted=1
-      fi
-    fi
-  fi
-  if [[ $emitted -eq 0 ]]; then
+  if ! collect_sample; then
     printf '{"timestamp":"%s","elapsed":%s,"available":false,"error":"query-failed","pools":[]}\n' "$timestamp" "$elapsed" >> "$log"
   fi
   sleep "$interval" &

@@ -98,6 +98,29 @@ cat <<'JSON'
 JSON
 ''', traced=True, undo=True, toast=True)
 
+    def test_unreachable_server_skips_fallback_queries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            calls = root / "calls"
+            client = root / "psql"
+            client.write_text('#!/bin/bash\necho call >> "' + str(calls) + '"\nexit 2\n')
+            client.chmod(0o755)
+            log = root / "stats.jsonl"
+            proc = subprocess.Popen(
+                ["bash", str(SCRIPT), "60", "10", str(client), "5432", str(log), "undo"],
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while not (log.exists() and log.stat().st_size) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                sample = json.loads(log.read_text())
+                self.assertFalse(sample["available"])
+                self.assertEqual(1, len(calls.read_text().splitlines()))
+            finally:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+
     def check_one_sample(self, script, *, traced, undo, toast):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
